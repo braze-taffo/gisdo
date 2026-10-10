@@ -13,6 +13,7 @@ import io
 import json
 import os
 import platform
+import re
 import struct
 import sys
 import time
@@ -20,7 +21,9 @@ import traceback
 
 
 PROTOCOL_VERSION = 1
-ALLOWED_TOOLBOXES = ("management", "analysis", "conversion")
+# 白名单须与规划侧暴露的工具清单一致；cartography 支持制图类任务
+# （导出 PNG/PPP X 的前置制图步骤）。
+ALLOWED_TOOLBOXES = ("management", "analysis", "conversion", "cartography")
 CUSTOM_TOOLS = (
     "inspect_aprx", "inspect_mxd", "inspect_gdb", "package_project", "verify_png"
 )
@@ -173,13 +176,62 @@ def parameter_schema(arcpy, toolbox, tool_name):
     return schema
 
 
+# 与 Rust 端 crates/safety 的 PATH_LIKE_DATATYPES 保持一致：ArcGIS 的
+# datatype 随界面语言本地化（英文版返回 "Feature Layer"，中文版返回
+# "要素图层"），两套官方名必须同时收录。只做组件精确匹配，避免
+# "值表" 这类值容器被子串规则误判成数据集。
+PATH_LIKE_DATATYPES = frozenset([
+    u"address locator", u"building layer", u"building scene layer",
+    u"cad drawing dataset", u"catalog layer", u"compressed file",
+    u"data element", u"dataset", u"feature class", u"feature dataset",
+    u"feature layer", u"file", u"folder", u"geodata server",
+    u"geometric network", u"las dataset", u"las dataset layer", u"layer",
+    u"map", u"mosaic dataset", u"mosaic layer", u"network dataset",
+    u"network dataset layer", u"parcel fabric", u"parcel fabric layer",
+    u"raster band", u"raster catalog", u"raster dataset", u"raster layer",
+    u"relationship class", u"scene layer", u"table", u"table view", u"tin",
+    u"tin layer", u"toolbox", u"topology", u"topology layer",
+    u"trajectory layer", u"utility network", u"utility network layer",
+    u"voxel layer", u"workspace",
+    u"要素图层", u"要素类", u"表视图", u"表", u"栅格数据集", u"栅格图层",
+    u"栅格波段", u"栅格目录", u"镶嵌图层", u"镶嵌数据集", u"工作空间",
+    u"文件", u"文件夹", u"压缩文件", u"文本文件", u"las 数据集",
+    u"las 数据集图层", u"tin", u"tin 图层", u"拓扑", u"拓扑图层",
+    u"几何网络", u"网络数据集", u"网络数据集图层", u"宗地结构",
+    u"宗地结构图层", u"关系类", u"地址定位器", u"数据元素", u"图层",
+    u"地图", u"工具箱", u"场景图层", u"建筑场景图层", u"建筑图层",
+    u"轨迹图层", u"目录图层", u"公共设施网络", u"公共设施网络图层",
+    u"geodataserver", u"数据集", u"复合地理数据集", u"要素集",
+    u"要素数据集", u"体素图层", u"cad 绘图数据集",
+])
+
+# 脚本环境导出的 GP 数据类型标识符（DEFeatureClass / GPFeatureLayer 等）。
+PY_DATASET_PREFIXES = (
+    "defile", "defolder", "deworkspace", "defeature", "deraster", "detable",
+    "gplayer", "gpfeature", "gpraster", "gptable",
+)
+
+
+def datatype_components(datatype):
+    if isinstance(datatype, (list, tuple)):
+        parts = []
+        for item in datatype:
+            parts.extend(datatype_components(item))
+        return parts
+    text = to_text(datatype or "").strip()
+    if not text:
+        return []
+    parts = re.split(r"[|;,]", text)
+    return [part.strip().lower() for part in parts if part.strip()]
+
+
 def looks_like_dataset_type(datatype):
-    text = to_text(datatype or "").lower()
-    return any(marker in text for marker in (
-        "defile", "defolder", "deworkspace", "defeature", "deraster", "detable",
-        "gplayer", "gpfeature", "gpraster", "gptable", "cad", "tin", "terrain",
-        u"文件", u"文件夹", u"工作空间", u"要素", u"栅格", u"表", u"图层", u"数据集"
-    ))
+    for component in datatype_components(datatype):
+        if component in PATH_LIKE_DATATYPES:
+            return True
+        if component.startswith(PY_DATASET_PREFIXES):
+            return True
+    return False
 
 
 def values(value):
@@ -188,12 +240,20 @@ def values(value):
     return [value]
 
 
+def _requires_table(joined):
+    # “值表”/Value Table 只是值容器，不含 表/表视图 这类真实数据表类型。
+    text = joined.lower()
+    has_table = "table" in text or u"表" in text
+    is_value_table = "value table" in text or u"值表" in text
+    return has_table and not is_value_table
+
+
 def validate_input_compatibility(arcpy, path, datatype):
     """Reject containers where a geoprocessing parameter requires a dataset."""
-    text = to_text(datatype or "").lower()
-    requires_feature = "feature" in text or u"要素" in text
-    requires_raster = "raster" in text or u"栅格" in text
-    requires_table = "table" in text or u"表" in text
+    joined = " ".join(datatype_components(datatype))
+    requires_feature = "feature" in joined or u"要素" in joined
+    requires_raster = "raster" in joined or u"栅格" in joined
+    requires_table = _requires_table(joined)
     if not (requires_feature or requires_raster or requires_table):
         return
     if os.path.isdir(path):

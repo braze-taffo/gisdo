@@ -148,3 +148,33 @@ def test_worker_rejects_folder_for_feature_parameter(tmp_path):
             )
     finally:
         sys.path.remove(common)
+
+
+def test_datatype_matching_is_bilingual_and_exact():
+    # ArcGIS datatype 随界面语言本地化；值表/Value Table 是值容器，
+    # 不能被子串规则（如“表”）误判成数据集。
+    common = os.path.join(ROOT, "workers", "common")
+    sys.path.insert(0, common)
+    try:
+        import worker_core
+        path_like = [
+            u"要素图层", "Feature Layer", "Feature Class", "Table View",
+            "Raster Dataset", "Workspace", "DEFeatureClass", "GPFeatureLayer",
+            "Feature Layer|Field", [u"表视图", u"栅格图层"],
+        ]
+        for datatype in path_like:
+            assert worker_core.looks_like_dataset_type(datatype), datatype
+        value_like = [
+            u"值表", "Value Table", "SQL Expression", "Linear unit",
+            "Coordinate System", "Field", "Boolean", u"字段", u"字符串",
+        ]
+        for datatype in value_like:
+            assert not worker_core.looks_like_dataset_type(datatype), datatype
+        # 表类检测不应把值表当成真实数据表。
+        assert not worker_core._requires_table(u"值表")
+        assert not worker_core._requires_table("Value Table")
+        assert worker_core._requires_table("Table View")
+        assert worker_core._requires_table(u"表")
+    finally:
+        sys.path.remove(common)
+

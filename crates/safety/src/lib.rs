@@ -19,10 +19,10 @@ pub enum SafetyError {
     DependencyCycle,
     #[error("未知或未开放的工具：{0}")]
     UnknownTool(String),
-    #[error("工具 {tool} 必须使用 {expected:?} 运行时，实际为 {actual:?}")]
+    #[error("工具 {tool} 必须使用 {expected:?} 之一，实际为 {actual:?}")]
     WrongRuntime {
         tool: String,
-        expected: gisdo_domain::RuntimeKind,
+        expected: Vec<gisdo_domain::RuntimeKind>,
         actual: gisdo_domain::RuntimeKind,
     },
     #[error("工具 {tool} 缺少必填参数：{parameter}")]
@@ -50,7 +50,10 @@ pub enum SafetyError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolSpec {
     pub name: String,
-    pub runtime: gisdo_domain::RuntimeKind,
+    /// 该工具可执行的运行时。官方工具在 Pro 与 ArcMap 上同名同参的占绝大多数，
+    /// 从工具清单导入时同时注册两处（Pro 专属工具除外）。
+    #[serde(default)]
+    pub runtimes: Vec<gisdo_domain::RuntimeKind>,
     #[serde(default)]
     pub required_params: Vec<String>,
     #[serde(default)]
@@ -64,6 +67,19 @@ pub struct ToolSpec {
     #[serde(default)]
     pub default_validation: ValidationPolicy,
 }
+
+/// 仅存在于 ArcGIS Pro、10.x ArcMap 没有的常用工具；
+/// 注册 ArcMap 别名时排除。名单之外的老版本差异由 Worker 执行期
+/// 活元数据校验兜底（工具不存在会报 ProtocolError 并触发重规划）。
+const PRO_ONLY_TOOLS: &[&str] = &[
+    "PairwiseBuffer",
+    "PairwiseClip",
+    "PairwiseDissolve",
+    "PairwiseIntegrate",
+    "PairwiseIntersect",
+    "ExportFeatures",
+    "ExportTable",
+];
 
 #[derive(Debug, Clone, Default)]
 pub struct ToolRegistry {
@@ -85,7 +101,7 @@ impl ToolRegistry {
         let specs = [
             (
                 "inspect_aprx",
-                Pro,
+                &[Pro][..],
                 vec!["project"],
                 vec!["project"],
                 vec![],
@@ -94,7 +110,7 @@ impl ToolRegistry {
             ),
             (
                 "inspect_gdb",
-                Pro,
+                &[Pro][..],
                 vec!["workspace"],
                 vec!["workspace"],
                 vec![],
@@ -103,7 +119,7 @@ impl ToolRegistry {
             ),
             (
                 "inspect_mxd",
-                Arcmap,
+                &[Arcmap][..],
                 vec!["project"],
                 vec!["project"],
                 vec![],
@@ -112,7 +128,7 @@ impl ToolRegistry {
             ),
             (
                 "extract_data",
-                Pro,
+                &[Pro][..],
                 vec!["project", "output"],
                 vec!["project"],
                 vec!["output"],
@@ -121,7 +137,7 @@ impl ToolRegistry {
             ),
             (
                 "package_project",
-                Pro,
+                &[Pro][..],
                 vec!["project", "output"],
                 vec!["project"],
                 vec!["output"],
@@ -130,7 +146,7 @@ impl ToolRegistry {
             ),
             (
                 "export_legacy_lines",
-                Arcmap,
+                &[Arcmap][..],
                 vec!["input", "output"],
                 vec!["input"],
                 vec!["output"],
@@ -139,7 +155,7 @@ impl ToolRegistry {
             ),
             (
                 "render_classified",
-                Native,
+                &[Native][..],
                 vec!["input", "output"],
                 vec!["input"],
                 vec!["output"],
@@ -148,7 +164,7 @@ impl ToolRegistry {
             ),
             (
                 "verify_png",
-                Native,
+                &[Native][..],
                 vec!["input"],
                 vec!["input"],
                 vec![],
@@ -158,9 +174,9 @@ impl ToolRegistry {
         ]
         .into_iter()
         .map(
-            |(name, runtime, required, inputs, outputs, write, validation)| ToolSpec {
+            |(name, runtimes, required, inputs, outputs, write, validation)| ToolSpec {
                 name: name.into(),
-                runtime,
+                runtimes: runtimes.iter().copied().collect(),
                 required_params: required.into_iter().map(str::to_owned).collect(),
                 input_params: inputs.into_iter().map(str::to_owned).collect(),
                 output_params: outputs.into_iter().map(str::to_owned).collect(),
@@ -229,21 +245,29 @@ impl ToolRegistry {
                 }
                 let write = !outputs.is_empty();
                 let destructive = short_name.starts_with("Delete") || short_name == "TruncateTable";
+                let default_validation = if write {
+                    ValidationPolicy::Dataset
+                } else {
+                    ValidationPolicy::None
+                };
+                // 同一工具同时注册 Pro 与 ArcMap 运行时（排除 Pro 专属工具），
+                // 让只有 ArcMap 的机器也能规划 management/analysis/conversion；
+                // 10.x 缺失的 Pro-only 工具由执行期活元数据校验兜底并触发重规划。
+                let mut runtimes = vec![gisdo_domain::RuntimeKind::Pro];
+                if !PRO_ONLY_TOOLS.contains(&short_name) {
+                    runtimes.push(gisdo_domain::RuntimeKind::Arcmap);
+                }
                 self.tools.insert(
                     name.clone(),
                     ToolSpec {
                         name,
-                        runtime: gisdo_domain::RuntimeKind::Pro,
+                        runtimes,
                         required_params: required,
                         input_params: inputs,
                         output_params: outputs,
                         write,
                         destructive,
-                        default_validation: if write {
-                            ValidationPolicy::Dataset
-                        } else {
-                            ValidationPolicy::None
-                        },
+                        default_validation,
                     },
                 );
             }
@@ -276,10 +300,10 @@ impl ToolRegistry {
         if spec.destructive {
             return Err(SafetyError::DestructiveTool(step.tool.clone()));
         }
-        if spec.runtime != step.runtime {
+        if !spec.runtimes.contains(&step.runtime) {
             return Err(SafetyError::WrongRuntime {
                 tool: step.tool.clone(),
-                expected: spec.runtime,
+                expected: spec.runtimes.clone(),
                 actual: step.runtime,
             });
         }
@@ -354,24 +378,91 @@ fn parameter_paths(value: Option<&Value>) -> Vec<PathBuf> {
 }
 
 /// ArcPy 参数 datatype 中表示文件系统数据/文件位置的类型；组件精确匹配。
+/// ArcGIS 的 datatype 随界面语言本地化（英文版返回 "Feature Layer"，
+/// 中文版返回 "要素图层"），因此两套官方显示名必须同时收录；
+/// DE*/GP* Python 标识符一并支持，覆盖以脚本形式导出的清单。
 const PATH_LIKE_DATATYPES: &[&str] = &[
+    // —— 英文（官方显示名，含空格按组件整体匹配）——
+    "Address Locator",
+    "Building Layer",
+    "Building Scene Layer",
+    "CAD Drawing Dataset",
+    "Catalog Layer",
+    "Compressed File",
+    "Data Element",
+    "Dataset",
+    "Feature Class",
+    "Feature Dataset",
+    "Feature Layer",
+    "File",
+    "Folder",
+    "GeoData Server",
+    "Geometric Network",
+    "LAS Dataset",
+    "LAS Dataset Layer",
+    "Layer",
+    "Map",
+    "Mosaic Dataset",
+    "Mosaic Layer",
+    "Network Dataset",
+    "Network Dataset Layer",
+    "Parcel Fabric",
+    "Parcel Fabric Layer",
+    "Raster Band",
+    "Raster Catalog",
+    "Raster Dataset",
+    "Raster Layer",
+    "Relationship Class",
+    "Scene Layer",
+    "Table",
+    "Table View",
+    "TIN",
+    "TIN Layer",
+    "Toolbox",
+    "Topology",
+    "Topology Layer",
+    "Trajectory Layer",
+    "Utility Network",
+    "Utility Network Layer",
+    "Voxel Layer",
+    "Workspace",
+    "DEFeatureClass",
+    "DEFeatureDataset",
+    "DEFile",
+    "DEFolder",
+    "DERasterDataset",
+    "DETable",
+    "DEWorkspace",
+    "GPFeatureLayer",
+    "GPRasterLayer",
+    "GPTableView",
+    // —— 中文（中文版 ArcGIS / GeoScene Pro 显示名）——
     "要素图层",
     "要素类",
     "表视图",
     "表",
     "栅格数据集",
     "栅格图层",
+    "栅格波段",
+    "栅格目录",
     "镶嵌图层",
     "镶嵌数据集",
     "工作空间",
     "文件",
     "文件夹",
+    "压缩文件",
     "文本文件",
     "LAS 数据集",
     "LAS 数据集图层",
+    "TIN",
     "TIN 图层",
     "拓扑",
     "拓扑图层",
+    "几何网络",
+    "网络数据集",
+    "网络数据集图层",
+    "宗地结构",
+    "宗地结构图层",
     "关系类",
     "地址定位器",
     "数据元素",
@@ -383,6 +474,7 @@ const PATH_LIKE_DATATYPES: &[&str] = &[
     "建筑图层",
     "轨迹图层",
     "目录图层",
+    "公共设施网络",
     "公共设施网络图层",
     "GeoDataServer",
     "数据集",
@@ -390,6 +482,7 @@ const PATH_LIKE_DATATYPES: &[&str] = &[
     "要素集",
     "要素数据集",
     "体素图层",
+    "CAD 绘图数据集",
 ];
 
 /// 判断参数 datatype 是否指向文件系统位置。字符串可含 `|` 分隔多类型，
@@ -618,7 +711,7 @@ mod tests {
             "native.copy".into(),
             ToolSpec {
                 name: "native.copy".into(),
-                runtime: RuntimeKind::Native,
+                runtimes: vec![RuntimeKind::Native],
                 required_params: vec!["input".into(), "output".into()],
                 input_params: vec!["input".into()],
                 output_params: vec!["output".into()],
@@ -770,5 +863,55 @@ mod tests {
         assert!(!is_path_like_datatype(Some(&json!(["线性单位", "字段"]))));
         assert!(is_path_like_datatype(None));
         assert!(is_path_like_datatype(Some(&json!(""))));
+    }
+
+    #[test]
+    fn english_datatypes_from_english_installs_are_path_like() {
+        assert!(is_path_like_datatype(Some(&json!("Feature Layer"))));
+        assert!(is_path_like_datatype(Some(&json!("Feature Class"))));
+        assert!(is_path_like_datatype(Some(&json!("Table View"))));
+        assert!(is_path_like_datatype(Some(&json!("Raster Dataset"))));
+        assert!(is_path_like_datatype(Some(&json!("Workspace"))));
+        assert!(is_path_like_datatype(Some(&json!("DEFeatureClass"))));
+        assert!(is_path_like_datatype(Some(&json!(["GPFeatureLayer"]))));
+        assert!(!is_path_like_datatype(Some(&json!("SQL Expression"))));
+        assert!(!is_path_like_datatype(Some(&json!("Value Table"))));
+        assert!(!is_path_like_datatype(Some(&json!("Linear unit"))));
+        assert!(!is_path_like_datatype(Some(&json!("Coordinate System"))));
+        assert!(!is_path_like_datatype(Some(&json!("Field"))));
+    }
+
+    #[test]
+    fn inventory_tools_accept_pro_and_arcmap_runtimes() {
+        let registry = inventory_registry();
+        for tool in [
+            "analysis.Buffer",
+            "management.Project",
+            "conversion.FeaturesToJSON",
+        ] {
+            let spec = registry.get(tool).expect(tool);
+            assert!(spec.runtimes.contains(&RuntimeKind::Pro), "{tool}");
+            assert!(spec.runtimes.contains(&RuntimeKind::Arcmap), "{tool}");
+        }
+        let pairwise = registry
+            .get("analysis.PairwiseClip")
+            .expect("pairwise clip");
+        assert!(pairwise.runtimes.contains(&RuntimeKind::Pro));
+        assert!(!pairwise.runtimes.contains(&RuntimeKind::Arcmap));
+
+        // ArcMap 运行时执行 analysis.Buffer 应通过校验（文件检查关闭）。
+        let arcmap_step = PlanStep {
+            runtime: RuntimeKind::Arcmap,
+            ..pro_step(
+                "buffer",
+                "analysis.Buffer",
+                json!({
+                    "in_features": "C:\\roads.shp",
+                    "out_feature_class": "C:\\out\\roads_buffer.shp",
+                    "buffer_distance_or_field": "100 Meters"
+                }),
+            )
+        };
+        assert!(registry.validate_step(&arcmap_step, false).is_ok());
     }
 }

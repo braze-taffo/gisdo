@@ -438,8 +438,27 @@ fn compact_inventory() -> String {
         .get("toolboxes")
         .and_then(Value::as_object)
         .expect("toolboxes present");
-    let mut lines = Vec::with_capacity(520);
-    for toolbox in ["management", "analysis", "conversion"] {
+    // 工具箱顺序即缓存前缀的一部分：优先渲染既有的三个官方工具箱保持
+    // 稳定前缀不变，用户重新导出的清单带来的额外工具箱按字典序追加在后。
+    const PREFERRED: [&str; 3] = ["management", "analysis", "conversion"];
+    let mut ordered: Vec<&String> = PREFERRED
+        .iter()
+        .filter_map(|name| boxes.get_key_value(*name).map(|(key, _)| key))
+        .collect();
+    let mut extra: Vec<&String> = boxes
+        .keys()
+        .filter(|name| !PREFERRED.contains(&name.as_str()))
+        .collect();
+    extra.sort();
+    ordered.extend(extra);
+    let mut lines = Vec::with_capacity(
+        boxes
+            .values()
+            .map(|v| v.as_array().map_or(1, Vec::len))
+            .sum::<usize>()
+            + ordered.len(),
+    );
+    for toolbox in ordered {
         let Some(tools) = boxes.get(toolbox).and_then(Value::as_array) else {
             continue;
         };
@@ -564,15 +583,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inventory_has_exactly_510_tools_and_stable_order() {
+    fn inventory_count_matches_fixture_and_order_is_stable() {
+        let root: Value = serde_json::from_str(INVENTORY_JSON).unwrap();
+        let expected: usize = root["toolboxes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .map(|tools| tools.as_array().map_or(0, Vec::len))
+            .sum();
         let inventory = compact_inventory();
         assert_eq!(
             inventory
                 .lines()
                 .filter(|line| line.starts_with("- "))
                 .count(),
-            510
+            expected
         );
+        assert_eq!(expected, 510, "内置清单应与发布基准一致");
+        // 既有三个官方工具箱始终排最前，保证缓存前缀跨版本稳定。
         assert!(inventory.find("## management").unwrap() < inventory.find("## analysis").unwrap());
         assert_eq!(LlmClient::stable_prefix_hash().len(), 64);
     }
