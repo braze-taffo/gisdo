@@ -1403,6 +1403,7 @@ dependencies = [
  "gisdo-llm",
  "gisdo-safety",
  "gisdo-worker-client",
+ "reqwest 0.12.28",
  "serde",
  "serde_json",
  "tempfile",

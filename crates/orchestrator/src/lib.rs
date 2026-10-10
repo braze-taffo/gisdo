@@ -356,7 +356,22 @@ impl<P: Planner + 'static, B: ExecutionBackend + 'static, R: Reporter + 'static>
                 inventory_ready = true;
             }
             self.set_status(task_id, TaskStatus::Planning).await?;
-            let planned = self.planner.create_plan(&context).await?;
+            // 规划期也要能被取消：LLM 请求最长跑满 ai_timeout，不能让
+            // cancel 只对执行期生效。注意错误不用 ? 直接传播——规划期错误
+            // 同样要进 replan 预算（MAX_REPLANS 兜底）。
+            let planned = tokio::select! {
+                result = self.planner.create_plan(&context) => result,
+                _ = cancel.cancelled() => return Err(OrchestratorError::Cancelled),
+            };
+            let planned = match planned {
+                Ok(planned) => planned,
+                Err(error) if replans < MAX_REPLANS && is_replannable(&error) => {
+                    replans += 1;
+                    context["previous_failure"] = Value::String(error.to_string());
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             if let Some(metrics) = planned.metrics {
                 let _ = self.events.send(OrchestratorEvent::LlmMetric {
                     task_id,
@@ -432,7 +447,11 @@ impl<P: Planner + 'static, B: ExecutionBackend + 'static, R: Reporter + 'static>
                             .events
                             .send(OrchestratorEvent::AssistantToken { task_id, token });
                     };
-                    let reported = self.reporter.report(&summary, &token_emit).await.ok();
+                    // 汇报期同样可取消；取消时放弃 LLM 汇报，走确定性兜底。
+                    let reported = tokio::select! {
+                        result = self.reporter.report(&summary, &token_emit) => result.ok(),
+                        _ = cancel.cancelled() => None,
+                    };
                     if let Some(metrics) =
                         reported.as_ref().and_then(|output| output.metrics.clone())
                     {
@@ -455,8 +474,8 @@ impl<P: Planner + 'static, B: ExecutionBackend + 'static, R: Reporter + 'static>
                 }
                 Err(error) if replans < MAX_REPLANS && is_replannable(&error) => {
                     replans += 1;
+                    // 失败反馈进 context：模型据此换工具/参数/输出路径。
                     context["previous_failure"] = Value::String(error.to_string());
-                    context["required_plan_version"] = Value::from(plan.version + 1);
                 }
                 Err(error) => return Err(error),
             }
@@ -715,19 +734,47 @@ impl<P: Planner + 'static, B: ExecutionBackend + 'static, R: Reporter + 'static>
     }
 }
 
+/// 值得带着失败反馈重规划一次的错误。MAX_REPLANS=1 兜底，不会循环。
 fn is_replannable(error: &OrchestratorError) -> bool {
-    matches!(
-        error,
+    match error {
+        // 写前执行失败：经典 replan 场景。
         OrchestratorError::Worker(WorkerError::Execution {
             write_started: false,
             ..
-        })
-    ) || matches!(error, OrchestratorError::Backend(_))
+        }) => true,
+        OrchestratorError::Backend(_) => true,
+        // 模型输出损坏（截断/围栏/前后缀文本）：重试往往能修复。
+        OrchestratorError::PlannerJson(_) => true,
+        // LLM 供给端抖动：限流/网关错误/传输中断。配置类错误确定性失败，不重试。
+        OrchestratorError::Llm(error) => match error {
+            LlmError::Transport(_) | LlmError::Protocol(_) => true,
+            LlmError::Http { status, .. } => {
+                matches!(status.as_u16(), 429 | 500 | 502 | 503 | 504)
+            }
+            LlmError::Config(_) | LlmError::Cancelled => false,
+        },
+        // 模型幻觉类计划错误（编造工具/参数、引用不存在的输入、撞上已有输出）：
+        // 带着 previous_failure 重规划一次让模型自我修正。
+        OrchestratorError::Safety(safety) => matches!(
+            safety,
+            SafetyError::UnknownTool(_)
+                | SafetyError::MissingParameter { .. }
+                | SafetyError::WrongRuntime { .. }
+                | SafetyError::MissingDependency { .. }
+                | SafetyError::DependencyCycle
+                | SafetyError::OutputMismatch
+                | SafetyError::MissingInput(_)
+                | SafetyError::ExistingOutput(_)
+                | SafetyError::RedundantValidation(_)
+        ),
+        _ => false,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gisdo_safety::SafetyError;
 
     #[test]
     fn planner_json_extraction_tolerates_fences_and_prose() {
@@ -741,5 +788,56 @@ mod tests {
         );
         assert_eq!(extract_json_object("  {\"a\":1}  "), "{\"a\":1}");
         assert_eq!(extract_json_object("完全不是 JSON"), "完全不是 JSON");
+    }
+
+    #[test]
+    fn replan_covers_planner_and_hallucination_failures() {
+        // 模型输出损坏 / 限流 / 传输中断 → 重规划。
+        assert!(is_replannable(&OrchestratorError::PlannerJson(
+            "截断".into()
+        )));
+        assert!(is_replannable(&OrchestratorError::Llm(LlmError::Http {
+            status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+            body: String::new(),
+        })));
+        assert!(is_replannable(&OrchestratorError::Llm(LlmError::Http {
+            status: reqwest::StatusCode::BAD_GATEWAY,
+            body: String::new(),
+        })));
+        // 配置错误是确定性的，重试无意义。
+        assert!(!is_replannable(&OrchestratorError::Llm(LlmError::Config(
+            "no key".into()
+        ))));
+        assert!(!is_replannable(&OrchestratorError::Llm(LlmError::Http {
+            status: reqwest::StatusCode::UNAUTHORIZED,
+            body: String::new(),
+        })));
+        // 模型幻觉类门禁错误 → 重规划自我修正。
+        for safety in [
+            SafetyError::UnknownTool("foo.Bar".into()),
+            SafetyError::MissingParameter {
+                tool: "foo.Bar".into(),
+                parameter: "x".into(),
+            },
+            SafetyError::MissingInput("C:\\missing.shp".into()),
+            SafetyError::ExistingOutput("C:\\out.shp".into()),
+            SafetyError::OutputMismatch,
+            SafetyError::DependencyCycle,
+        ] {
+            assert!(is_replannable(&OrchestratorError::Safety(safety)));
+        }
+        // 结构性错误不该烧 replan。
+        assert!(!is_replannable(&OrchestratorError::Safety(
+            SafetyError::EmptyPlan
+        )));
+        assert!(!is_replannable(&OrchestratorError::Cancelled));
+        // 写中失败绝不能 replan。
+        assert!(!is_replannable(&OrchestratorError::Worker(
+            WorkerError::Execution {
+                message: "mid-write".into(),
+                write_started: true,
+                severe: true,
+            }
+        )));
     }
 }

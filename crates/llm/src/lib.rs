@@ -84,6 +84,40 @@ pub struct LlmMetrics {
 pub struct LlmResponse {
     pub content: String,
     pub metrics: LlmMetrics,
+    /// 最后一个 SSE 事件的 finish_reason（"stop"/"length"/…）。
+    /// "length" 意味着输出被 max_tokens 截断。
+    pub finish_reason: Option<String>,
+}
+
+impl LlmResponse {
+    fn merge_truncated(self, rest: LlmResponse, started: Instant) -> LlmResponse {
+        let first_token_ms = self.metrics.first_token_ms.or(rest.metrics.first_token_ms);
+        let usage = Usage {
+            input_tokens: self
+                .metrics
+                .usage
+                .input_tokens
+                .max(rest.metrics.usage.input_tokens),
+            output_tokens: Some(
+                self.metrics.usage.output_tokens.unwrap_or(0)
+                    + rest.metrics.usage.output_tokens.unwrap_or(0),
+            ),
+            cached_tokens: self
+                .metrics
+                .usage
+                .cached_tokens
+                .or(rest.metrics.usage.cached_tokens),
+        };
+        LlmResponse {
+            content: format!("{}{}", self.content, rest.content),
+            metrics: LlmMetrics {
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                first_token_ms,
+                usage,
+            },
+            finish_reason: rest.finish_reason,
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -146,7 +180,7 @@ impl LlmClient {
     pub async fn plan(
         &self,
         context: &Value,
-        on_token: impl FnMut(&str),
+        mut on_token: impl FnMut(&str),
     ) -> Result<LlmResponse, LlmError> {
         let body = json!({
             "model": self.config.model,
@@ -160,14 +194,14 @@ impl LlmClient {
             "max_tokens": MAX_OUTPUT_TOKENS,
             "temperature": 0
         });
-        self.stream(with_thinking(body, &self.config), on_token)
+        self.stream_with_continuation(with_thinking(body, &self.config), &mut on_token)
             .await
     }
 
     pub async fn report(
         &self,
         result_summary: &Value,
-        on_token: impl FnMut(&str),
+        mut on_token: impl FnMut(&str),
     ) -> Result<LlmResponse, LlmError> {
         let body = json!({
             "model": self.config.model,
@@ -180,7 +214,7 @@ impl LlmClient {
             "max_tokens": MAX_OUTPUT_TOKENS,
             "temperature": 0
         });
-        self.stream(
+        self.stream_with_continuation(
             with_thinking(
                 body,
                 &LlmConfig {
@@ -188,9 +222,33 @@ impl LlmClient {
                     ..(*self.config).clone()
                 },
             ),
-            on_token,
+            &mut on_token,
         )
         .await
+    }
+
+    /// 输出被 max_tokens 截断（finish_reason=length）时，把已生成的部分
+    /// 作为 assistant 消息发回并要求续写，拼接成完整内容。最多续写一次：
+    /// 再截断说明任务本身超出模型预算，拼接的 JSON 交给上层解析兜底。
+    async fn stream_with_continuation(
+        &self,
+        mut body: Value,
+        on_token: &mut impl FnMut(&str),
+    ) -> Result<LlmResponse, LlmError> {
+        let started = Instant::now();
+        let mut response = self.stream(body.clone(), |token| on_token(token)).await?;
+        if response.finish_reason.as_deref() == Some("length") && !response.content.is_empty() {
+            let partial = response.content.clone();
+            if let Some(messages) = body.get_mut("messages").and_then(Value::as_array_mut) {
+                messages.push(json!({"role":"assistant","content":partial}));
+                messages.push(json!({"role":"user","content":"从上次中断处继续输出剩余内容：不要重复任何已输出的字符，直接从截断处续写。"}));
+                let rest = self.stream(body, |token| on_token(token)).await?;
+                if !rest.content.is_empty() {
+                    response = response.merge_truncated(rest, started);
+                }
+            }
+        }
+        Ok(response)
     }
 
     async fn stream(
@@ -228,6 +286,7 @@ impl LlmClient {
         let mut content = String::new();
         let mut first_token_ms = None;
         let mut usage = Usage::default();
+        let mut finish_reason = None;
         while let Some(chunk) = stream.next().await {
             for event in decoder.push(&chunk?) {
                 if event == "[DONE]" {
@@ -244,6 +303,12 @@ impl LlmClient {
                     }
                     on_token(piece);
                     content.push_str(piece);
+                }
+                if let Some(reason) = value
+                    .pointer("/choices/0/finish_reason")
+                    .and_then(Value::as_str)
+                {
+                    finish_reason = Some(reason.to_owned());
                 }
                 if let Some(server_usage) = value.get("usage") {
                     usage = parse_usage(server_usage);
@@ -263,6 +328,12 @@ impl LlmClient {
                 on_token(piece);
                 content.push_str(piece);
             }
+            if let Some(reason) = value
+                .pointer("/choices/0/finish_reason")
+                .and_then(Value::as_str)
+            {
+                finish_reason = Some(reason.to_owned());
+            }
             if let Some(server_usage) = value.get("usage") {
                 usage = parse_usage(server_usage);
             }
@@ -279,6 +350,7 @@ impl LlmClient {
                 first_token_ms,
                 usage,
             },
+            finish_reason,
         })
     }
 
@@ -288,7 +360,8 @@ impl LlmClient {
         body: &Value,
     ) -> Result<reqwest::Response, LlmError> {
         const RETRYABLE_STATUS: [u16; 5] = [429, 500, 502, 503, 504];
-        let mut attempt = 0_u8;
+        const MAX_ATTEMPTS: u32 = 3;
+        let mut attempt = 0_u32;
         loop {
             let outcome = self
                 .http
@@ -299,18 +372,27 @@ impl LlmClient {
                 .await;
             let response = match outcome {
                 Ok(response) => response,
-                // 连接失败等传输错误重试一次，避免瞬时网络抖动直接杀死任务。
-                Err(_) if attempt == 0 => {
+                // 连接失败等传输错误按指数退避重试，避免瞬时网络抖动杀死任务。
+                Err(_) if attempt + 1 < MAX_ATTEMPTS => {
                     attempt += 1;
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
                     continue;
                 }
                 Err(error) => return Err(error.into()),
             };
-            if attempt == 0 && RETRYABLE_STATUS.contains(&response.status().as_u16()) {
+            if attempt + 1 < MAX_ATTEMPTS && RETRYABLE_STATUS.contains(&response.status().as_u16())
+            {
                 attempt += 1;
+                // 限流时优先尊重服务端的 Retry-After；否则指数退避。
+                let retry_after = response
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok())
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+                    .unwrap_or(0)
+                    .clamp(1, 30);
                 let _ = response.text().await;
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                tokio::time::sleep(Duration::from_secs(retry_after.max(1 << attempt))).await;
                 continue;
             }
             return Ok(response);
@@ -350,6 +432,10 @@ impl LlmClient {
                 first_token_ms,
                 usage,
             },
+            finish_reason: payload
+                .pointer("/choices/0/finish_reason")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
         })
     }
 }

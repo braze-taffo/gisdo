@@ -22,30 +22,37 @@ use uuid::Uuid;
 
 // ---------- fakes ----------
 
+type PlannerOutcome = Result<PlannedOutcome, OrchestratorError>;
+
 struct FakePlanner {
-    outcomes: Mutex<VecDeque<PlannedOutcome>>,
+    outcomes: Mutex<VecDeque<PlannerOutcome>>,
+    calls: Mutex<usize>,
 }
 
 impl FakePlanner {
-    fn new(outcomes: Vec<PlannedOutcome>) -> Self {
+    fn new(outcomes: Vec<PlannerOutcome>) -> Self {
         Self {
             outcomes: Mutex::new(outcomes.into()),
+            calls: Mutex::new(0),
         }
+    }
+
+    async fn call_count(&self) -> usize {
+        *self.calls.lock().await
     }
 }
 
 #[async_trait::async_trait]
 impl Planner for FakePlanner {
-    async fn create_plan(&self, _context: &Value) -> Result<PlannedOutcome, OrchestratorError> {
+    async fn create_plan(&self, _context: &Value) -> PlannerOutcome {
+        *self.calls.lock().await += 1;
         let mut outcomes = self.outcomes.lock().await;
-        // 队列耗尽时复用最后一个结果，模拟稳定重规划。
-        let index = if outcomes.is_empty() { 0 } else { 0 };
         if outcomes.is_empty() {
             return Err(OrchestratorError::Backend(
                 "planner outcomes exhausted".into(),
             ));
         }
-        Ok(outcomes.remove(index).expect("non-empty"))
+        outcomes.pop_front().expect("non-empty")
     }
 }
 
@@ -132,21 +139,21 @@ impl Reporter for FakeReporter {
 
 // ---------- helpers ----------
 
-fn outcome(plan: TaskPlan) -> PlannedOutcome {
-    PlannedOutcome {
+fn outcome(plan: TaskPlan) -> PlannerOutcome {
+    Ok(PlannedOutcome {
         outcome: PlanOutcome::Ready { plan },
         metrics: None,
-    }
+    })
 }
 
-fn needs_input(question: &str) -> PlannedOutcome {
-    PlannedOutcome {
+fn needs_input(question: &str) -> PlannerOutcome {
+    Ok(PlannedOutcome {
         outcome: PlanOutcome::NeedsInput {
             question: question.into(),
             options: vec![],
         },
         metrics: None,
-    }
+    })
 }
 
 /// 单写步骤计划；ConfirmWrites 模式下会要求确认。
@@ -496,4 +503,37 @@ async fn write_started_failure_marks_task_uncertain() {
         }
         other => panic!("期望 TaskFailed，实际 {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn planner_llm_failure_replans_and_completes() {
+    let dir = tempfile::tempdir().unwrap();
+    // 第一次规划返回 LLM 限流错误，第二次给出计划；Autonomous 模式免确认，
+    // 便于把断言集中在“规划错误可重试”上。
+    let planner = Arc::new(FakePlanner::new(vec![
+        Err(OrchestratorError::Llm(gisdo_llm::LlmError::Http {
+            status: reqwest::StatusCode::TOO_MANY_REQUESTS,
+            body: String::new(),
+        })),
+        outcome(write_plan(dir.path(), "s1")),
+    ]));
+    let registry = write_registry();
+    let backend = Arc::new(FakeBackend::default());
+    let orchestrator = Orchestrator::new(
+        planner.clone(),
+        backend.clone(),
+        Arc::new(FakeReporter),
+        registry,
+        AutonomyMode::Autonomous,
+    );
+    let task_id = orchestrator
+        .start_task(None, "goal".into(), json!({"goal":"goal"}))
+        .await;
+    let status = wait_status(&orchestrator, task_id, |status| {
+        matches!(status, TaskStatus::Completed | TaskStatus::Failed)
+    })
+    .await;
+    assert_eq!(status, TaskStatus::Completed);
+    assert_eq!(backend.executed_ids().await, vec!["s1".to_string()]);
+    assert_eq!(planner.call_count().await, 2, "限流后应重试一次规划");
 }
