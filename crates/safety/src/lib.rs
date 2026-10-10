@@ -401,6 +401,8 @@ const PATH_LIKE_DATATYPES: &[&str] = &[
     "LAS Dataset",
     "LAS Dataset Layer",
     "Layer",
+    "Group Layer",
+    "Terrain Layer",
     "Map",
     "Mosaic Dataset",
     "Mosaic Layer",
