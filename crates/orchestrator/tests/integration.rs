@@ -27,6 +27,7 @@ type PlannerOutcome = Result<PlannedOutcome, OrchestratorError>;
 struct FakePlanner {
     outcomes: Mutex<VecDeque<PlannerOutcome>>,
     calls: Mutex<usize>,
+    last_context: Mutex<Value>,
 }
 
 impl FakePlanner {
@@ -34,18 +35,24 @@ impl FakePlanner {
         Self {
             outcomes: Mutex::new(outcomes.into()),
             calls: Mutex::new(0),
+            last_context: Mutex::new(Value::Null),
         }
     }
 
     async fn call_count(&self) -> usize {
         *self.calls.lock().await
     }
+
+    async fn last_context(&self) -> Value {
+        self.last_context.lock().await.clone()
+    }
 }
 
 #[async_trait::async_trait]
 impl Planner for FakePlanner {
-    async fn create_plan(&self, _context: &Value) -> PlannerOutcome {
+    async fn create_plan(&self, context: &Value) -> PlannerOutcome {
         *self.calls.lock().await += 1;
+        *self.last_context.lock().await = context.clone();
         let mut outcomes = self.outcomes.lock().await;
         if outcomes.is_empty() {
             return Err(OrchestratorError::Backend(
@@ -536,4 +543,110 @@ async fn planner_llm_failure_replans_and_completes() {
     assert_eq!(status, TaskStatus::Completed);
     assert_eq!(backend.executed_ids().await, vec!["s1".to_string()]);
     assert_eq!(planner.call_count().await, 2, "限流后应重试一次规划");
+}
+
+#[tokio::test]
+async fn partial_wave_failure_preserves_successful_steps_and_feeds_back() {
+    let dir = tempfile::tempdir().unwrap();
+    // 同一波次两个运行时组：Native 成功、Pro 失败一次后 replan 放行。
+    use gisdo_safety::ToolSpec;
+    let registry = Arc::new(ToolRegistry::new([
+        ToolSpec {
+            name: "test.write".into(),
+            runtimes: vec![RuntimeKind::Native],
+            required_params: vec!["output".into()],
+            input_params: vec![],
+            output_params: vec!["output".into()],
+            write: true,
+            destructive: false,
+            default_validation: ValidationPolicy::None,
+        },
+        ToolSpec {
+            name: "test.write_pro".into(),
+            runtimes: vec![RuntimeKind::Pro],
+            required_params: vec!["output".into()],
+            input_params: vec![],
+            output_params: vec!["output".into()],
+            write: true,
+            destructive: false,
+            default_validation: ValidationPolicy::None,
+        },
+    ]));
+    let multi_step =
+        |first_id: &str, second_id: &str, first_out: &str, second_out: &str| TaskPlan {
+            version: 1,
+            id: Uuid::new_v4(),
+            goal: "wave".into(),
+            expected_outputs: vec![],
+            steps: vec![
+                PlanStep {
+                    id: first_id.into(),
+                    stage: None,
+                    requirement_refs: vec![],
+                    runtime: RuntimeKind::Native,
+                    tool: "test.write".into(),
+                    params: json!({"output": dir.path().join(first_out)}),
+                    depends_on: vec![],
+                    validation: ValidationPolicy::None,
+                },
+                PlanStep {
+                    id: second_id.into(),
+                    stage: None,
+                    requirement_refs: vec![],
+                    runtime: RuntimeKind::Pro,
+                    tool: "test.write_pro".into(),
+                    params: json!({"output": dir.path().join(second_out)}),
+                    depends_on: vec![],
+                    validation: ValidationPolicy::None,
+                },
+            ],
+        };
+    let planner = Arc::new(FakePlanner::new(vec![
+        outcome(multi_step("s_native", "s_pro", "a.bin", "b.bin")),
+        outcome(multi_step("s_native2", "s_pro", "c.bin", "b.bin")),
+    ]));
+    let backend = Arc::new(FakeBackend::fail_on("s_pro", "transient", false, false));
+    let orchestrator = Orchestrator::new(
+        planner.clone(),
+        backend.clone(),
+        Arc::new(FakeReporter),
+        registry,
+        AutonomyMode::Autonomous,
+    );
+    let task_id = orchestrator
+        .start_task(None, "goal".into(), json!({"goal":"goal"}))
+        .await;
+    let status = wait_status(&orchestrator, task_id, |status| {
+        matches!(status, TaskStatus::Completed | TaskStatus::Failed)
+    })
+    .await;
+    assert_eq!(status, TaskStatus::Completed);
+
+    // replan 前的成功步骤（s_native）必须反馈给 planner。
+    let context = planner.last_context().await;
+    let completed = context
+        .pointer("/completed_steps/steps")
+        .expect("completed_steps 缺失");
+    let ids: Vec<&str> = completed
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|step| step.get("step_id").and_then(Value::as_str))
+        .collect();
+    assert!(
+        ids.contains(&"s_native"),
+        "成功步骤应反馈给 planner: {ids:?}"
+    );
+    // 反馈须明确警告不要复用产物路径。
+    let note = context
+        .pointer("/completed_steps/note")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    assert!(note.contains("输出路径"));
+
+    // 执行痕迹：s_native 首轮成功、s_pro replan 后成功、s_native2 二轮执行。
+    let executed = backend.executed_ids().await;
+    assert!(executed.contains(&"s_native".to_string()));
+    assert!(executed.contains(&"s_pro".to_string()));
+    assert!(executed.contains(&"s_native2".to_string()));
 }

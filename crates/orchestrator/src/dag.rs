@@ -153,15 +153,28 @@ impl<B: ExecutionBackend> DagExecutor<B> {
                     return Err(OrchestratorError::Cancelled);
                 }
             };
+            // 波次内部分失败：先排空所有组、保住成功组的结果与事件，
+            // 再返回首个错误。提前 return 会把已成功步骤的产物凭空抹掉，
+            // 让重规划重跑它们并撞上"输出已存在"。
+            let mut first_error: Option<OrchestratorError> = None;
             for group in grouped {
-                let results = group?;
-                for result in results {
-                    emit(crate::OrchestratorEvent::StepCompleted {
-                        task_id,
-                        result: result.clone(),
-                    });
-                    all_results.push(result);
+                match group {
+                    Ok(results) => {
+                        for result in results {
+                            emit(crate::OrchestratorEvent::StepCompleted {
+                                task_id,
+                                result: result.clone(),
+                            });
+                            all_results.push(result);
+                        }
+                    }
+                    Err(error) => {
+                        first_error.get_or_insert(error);
+                    }
                 }
+            }
+            if let Some(error) = first_error {
+                return Err(error);
             }
         }
         Ok(all_results)

@@ -318,6 +318,8 @@ impl<P: Planner + 'static, B: ExecutionBackend + 'static, R: Reporter + 'static>
     async fn run_task(&self, task_id: Uuid, mut context: Value) -> Result<(), OrchestratorError> {
         let mut replans = 0;
         let mut inventory_ready = false;
+        // 跨 replan 轮次累积的已成功步骤：喂回 planner 避免重跑/路径冲突。
+        let completed_steps: Arc<Mutex<Vec<StepResult>>> = Arc::new(Mutex::new(Vec::new()));
         let (cancel, write_flag) = {
             let mut tasks = self.tasks.lock().await;
             let task = tasks
@@ -367,7 +369,13 @@ impl<P: Planner + 'static, B: ExecutionBackend + 'static, R: Reporter + 'static>
                 Ok(planned) => planned,
                 Err(error) if replans < MAX_REPLANS && is_replannable(&error) => {
                     replans += 1;
-                    context["previous_failure"] = Value::String(error.to_string());
+                    inject_replan_feedback(
+                        task_id,
+                        &mut context,
+                        error.to_string(),
+                        &completed_steps,
+                    )
+                    .await;
                     continue;
                 }
                 Err(error) => return Err(error),
@@ -419,12 +427,22 @@ impl<P: Planner + 'static, B: ExecutionBackend + 'static, R: Reporter + 'static>
                 .filter(|step| self.touches_user_data(step))
                 .map(|step| step.id.clone())
                 .collect();
+            let completed_sink = &completed_steps;
             let emit = |event| {
                 // 写步骤实际开始执行时才置位：整计划预置会把零写入的取消也标成 Uncertain。
-                if let OrchestratorEvent::StepStarted { step_id, .. } = &event
-                    && write_step_ids.contains(step_id)
-                {
-                    write_flag.store(true, Ordering::SeqCst);
+                match &event {
+                    OrchestratorEvent::StepStarted { step_id, .. }
+                        if write_step_ids.contains(step_id) =>
+                    {
+                        write_flag.store(true, Ordering::SeqCst);
+                    }
+                    // 记录已成功步骤：replan 时喂回 planner，避免重跑/复用路径。
+                    OrchestratorEvent::StepCompleted { result, .. } => {
+                        if let Ok(mut sink) = completed_sink.try_lock() {
+                            sink.push(result.clone());
+                        }
+                    }
+                    _ => {}
                 }
                 let _ = self.events.send(event);
             };
@@ -475,7 +493,13 @@ impl<P: Planner + 'static, B: ExecutionBackend + 'static, R: Reporter + 'static>
                 Err(error) if replans < MAX_REPLANS && is_replannable(&error) => {
                     replans += 1;
                     // 失败反馈进 context：模型据此换工具/参数/输出路径。
-                    context["previous_failure"] = Value::String(error.to_string());
+                    inject_replan_feedback(
+                        task_id,
+                        &mut context,
+                        error.to_string(),
+                        &completed_steps,
+                    )
+                    .await;
                 }
                 Err(error) => return Err(error),
             }
@@ -731,6 +755,39 @@ impl<P: Planner + 'static, B: ExecutionBackend + 'static, R: Reporter + 'static>
                     | TaskStatus::Cancelling
             )
         })
+    }
+}
+
+/// replan 反馈：失败原因 + 已成功步骤清单（提示不要重做、不要复用其输出路径）
+/// + 新的版本化输出后缀（避免再次生成与已存在产物冲突的路径）。
+async fn inject_replan_feedback(
+    task_id: Uuid,
+    context: &mut Value,
+    failure: String,
+    completed_steps: &Arc<Mutex<Vec<StepResult>>>,
+) {
+    context["previous_failure"] = Value::String(failure);
+    let completed = completed_steps.lock().await.clone();
+    context["completed_steps"] = json!({
+        "note": "以下步骤已成功执行，产物已存在于磁盘：不要再为它们生成步骤，也不要把它们的输出路径用作任何新步骤的输出。",
+        "steps": completed
+            .iter()
+            .map(|result| {
+                json!({
+                    "step_id": result.step_id,
+                    "artifacts": result.artifacts.iter().map(|path| path.display().to_string()).collect::<Vec<_>>(),
+                })
+            })
+            .collect::<Vec<_>>(),
+    });
+    if let Some(policy) = context
+        .get_mut("discovery_policy")
+        .and_then(Value::as_object_mut)
+    {
+        policy.insert(
+            "output_suffix".into(),
+            Value::String(Utc::now().format("%Y%m%d_%H%M%S").to_string()),
+        );
     }
 }
 
