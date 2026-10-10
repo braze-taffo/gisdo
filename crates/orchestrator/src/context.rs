@@ -18,16 +18,6 @@ use uuid::Uuid;
 use crate::skills::{DOCUMENT_INTAKE_CONTRACT, DOCUMENT_INTAKE_SKILL};
 use crate::{OrchestratorError, OrchestratorEvent};
 
-/// 勘察失败后的重试顺序由调用方决定；这里只封装单次后端调用与事件。
-pub(crate) async fn inspect_roots<B: crate::dag::ExecutionBackend>(
-    backend: &B,
-    task_id: Uuid,
-    runtime: RuntimeKind,
-    roots: Vec<PathBuf>,
-) -> Result<Value, OrchestratorError> {
-    backend.inspect_paths(runtime, task_id, roots).await
-}
-
 /// 把只读勘察结果写进 context。返回成功勘察所用的运行时（供偏好记忆）。
 pub(crate) async fn enrich_with_inventory<B: crate::dag::ExecutionBackend>(
     backend: &B,
