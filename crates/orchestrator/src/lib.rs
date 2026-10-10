@@ -280,6 +280,13 @@ impl<P: Planner + 'static, B: ExecutionBackend + 'static, R: Reporter + 'static>
         self.events.subscribe()
     }
 
+    /// 写入或破坏性（删除族）步骤都会实质改变用户数据；
+    /// 取消/失败时的 Uncertain 判定与确认策略都以它为准。
+    fn touches_user_data(&self, step: &PlanStep) -> bool {
+        self.registry.is_write(&step.tool).unwrap_or(true)
+            || self.registry.is_destructive(&step.tool).unwrap_or(false)
+    }
+
     pub async fn start_task(
         self: &Arc<Self>,
         conversation_id: Option<Uuid>,
@@ -390,10 +397,11 @@ impl<P: Planner + 'static, B: ExecutionBackend + 'static, R: Reporter + 'static>
                 self.await_approval(task_id, plan.clone(), &hash).await?;
             }
             self.set_status(task_id, TaskStatus::Running).await?;
+            // 破坏性工具没有输出参数但同样改变数据：取消/失败时也要判 Uncertain。
             let write_step_ids: HashSet<String> = plan
                 .steps
                 .iter()
-                .filter(|step| self.registry.is_write(&step.tool).unwrap_or(true))
+                .filter(|step| self.touches_user_data(step))
                 .map(|step| step.id.clone())
                 .collect();
             let emit = |event| {
@@ -566,11 +574,7 @@ impl<P: Planner + 'static, B: ExecutionBackend + 'static, R: Reporter + 'static>
                 };
                 self.await_approval(task_id, single.clone(), hash).await?;
                 self.set_status(task_id, TaskStatus::Running).await?;
-                if self
-                    .registry
-                    .is_write(&single.steps[0].tool)
-                    .unwrap_or(true)
-                {
+                if self.touches_user_data(&single.steps[0]) {
                     self.tasks
                         .lock()
                         .await

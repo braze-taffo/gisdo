@@ -39,8 +39,6 @@ pub enum SafetyError {
     OutputMismatch,
     #[error("计划包含重复校验工具 {0}；执行器会自动校验 count/CRS/extent")]
     RedundantValidation(String),
-    #[error("GISdo 不执行删除操作：{0}；如需清理请手动处理对应文件")]
-    DestructiveTool(String),
     #[error("计划不包含任何步骤")]
     EmptyPlan,
     #[error("无法读取工具清单：{0}")]
@@ -62,6 +60,8 @@ pub struct ToolSpec {
     pub output_params: Vec<String>,
     #[serde(default)]
     pub write: bool,
+    /// 破坏性工具标记（Delete 族/TruncateTable）。不阻止规划，
+    /// 但确认策略会按写入对待：ConfirmWrites 模式必须二次确认。
     #[serde(default)]
     pub destructive: bool,
     #[serde(default)]
@@ -287,6 +287,12 @@ impl ToolRegistry {
     pub fn is_write(&self, name: &str) -> Option<bool> {
         self.get(name).map(|s| s.write)
     }
+    /// 破坏性工具（Delete 族/TruncateTable）不再硬拒绝，而是交给
+    /// 提示词软约束限定范围 + 确认策略升级：含此类步骤的计划在
+    /// ConfirmWrites 模式下必须二次确认。
+    pub fn is_destructive(&self, name: &str) -> Option<bool> {
+        self.get(name).map(|s| s.destructive)
+    }
 
     pub fn validate_step(&self, step: &PlanStep, check_files: bool) -> Result<(), SafetyError> {
         if step.tool.eq_ignore_ascii_case("management.GetCount")
@@ -297,9 +303,6 @@ impl ToolRegistry {
         let spec = self
             .get(&step.tool)
             .ok_or_else(|| SafetyError::UnknownTool(step.tool.clone()))?;
-        if spec.destructive {
-            return Err(SafetyError::DestructiveTool(step.tool.clone()));
-        }
         if !spec.runtimes.contains(&step.runtime) {
             return Err(SafetyError::WrongRuntime {
                 tool: step.tool.clone(),
@@ -824,7 +827,7 @@ mod tests {
     }
 
     #[test]
-    fn destructive_tools_are_rejected() {
+    fn destructive_tools_are_flagged_not_blocked() {
         let registry = inventory_registry();
         let temp = tempfile::tempdir().unwrap();
         let victim = temp.path().join("victim.shp");
@@ -834,17 +837,17 @@ mod tests {
             "management.DeleteFeatures",
             "management.TruncateTable",
         ] {
+            assert_eq!(registry.is_destructive(tool), Some(true), "{tool}");
             let step = pro_step(
                 "delete",
                 tool,
                 json!({"in_data": victim, "in_features": victim, "in_table": victim}),
             );
-            let err = registry.validate_step(&step, false).unwrap_err();
-            assert!(
-                matches!(err, SafetyError::DestructiveTool(_)),
-                "{tool}: {err:?}"
-            );
+            // 硬拒绝已移除：参数齐全（目标存在）即可通过校验。
+            assert!(registry.validate_step(&step, true).is_ok(), "{tool}");
         }
+        assert_eq!(registry.is_destructive("analysis.Buffer"), Some(false));
+        assert_eq!(registry.is_destructive("analysis.NoSuchTool"), None);
     }
 
     #[test]

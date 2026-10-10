@@ -247,9 +247,12 @@ impl WorkerProcess {
         events: &broadcast::Sender<WorkerEvent>,
     ) -> Result<Vec<Value>, WorkerError> {
         let request_id = Uuid::new_v4();
-        let may_write = steps
-            .iter()
-            .any(|step| step.validation != gisdo_domain::ValidationPolicy::None);
+        // 带校验的步骤或破坏性工具（Delete 族）在传输层故障（EOF/超时）时
+        // 无法确认数据是否已被改动，一律按"写已开始"分类。
+        let may_write = steps.iter().any(|step| {
+            step.validation != gisdo_domain::ValidationPolicy::None
+                || is_destructive_tool(&step.tool)
+        });
         self.send(&WorkerRequest::ExecutePlan {
             request_id,
             task_id,
@@ -430,6 +433,13 @@ fn parse_event(line: &str) -> Result<WorkerEvent, WorkerError> {
     serde_json::from_str(line).map_err(|error| {
         WorkerError::Protocol(format!("stdout 必须只包含 JSONL：{error}; line={line:?}"))
     })
+}
+
+/// 与 safety 注册表同准则的名称级判断：worker-client 不依赖 safety，
+/// 传输层失败分类只需要"这一步是否会改数据"的保守答案。
+fn is_destructive_tool(tool: &str) -> bool {
+    let name = tool.rsplit('.').next().unwrap_or(tool);
+    name.starts_with("Delete") || name.eq_ignore_ascii_case("TruncateTable")
 }
 
 struct Slot {

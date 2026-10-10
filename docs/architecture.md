@@ -42,6 +42,8 @@ stateDiagram-v2
 
 The frontend never opens SQLite, reads credentials, builds Worker parameters, or accesses the filesystem. Every write is derived and checked twice: first by Rust against the repository tool registry, then by the Python Worker against live ArcPy parameter metadata. `arcpy.env.overwriteOutput` is always false.
 
+删除/重命名/移动不再硬拒绝，而是"软约束 + 确认升级"：LLM 系统提示词限定删除只允许作用于用户明确指名的数据；破坏性工具（Delete 族/TruncateTable）在 ConfirmWrites 模式按写入对待，必须二次确认；其取消/失败按 `uncertain` 处理（Worker 与 Rust 两端的 write_started 语义都覆盖破坏性工具）。输出路径依然硬性要求"事先不存在"，覆盖被无条件拒绝。
+
 Windows Credential Manager holds the LLM API key. SQLite stores only `llm-api-key`. Worker stdout is protocol-only UTF-8 JSON Lines; any non-JSON stdout is a protocol failure.
 
 ## ArcGIS adaptation

@@ -14,7 +14,7 @@ const INVENTORY_JSON: &str = include_str!("../../../fixtures/arcgis_tool_invento
 const SYSTEM_RULES: &str = r#"你是 GISdo 的 GIS 规划器。你通过受控工具操作 GeoScene Pro、ArcGIS Pro 与 ArcMap。
 
 不可协商规则：
-1. 永不删除、覆盖、截断、重命名或移动用户文件；每个输出必须事先不存在并使用版本化路径。
+1. 不要乱删用户文件。删除、重命名、移动类工具（management.Delete、management.Rename 等）只允许作用于用户在目标、clarifications 或项目资料中明确指名要删除/改名/移动的数据；禁止为了清理中间产物、腾出空间或规避输出冲突而主动删除。每个输出必须事先不存在并使用版本化新路径，绝不覆盖已有数据——因此正常规划根本不需要删除或覆盖任何东西。
 2. 只输出调用方要求的 JSON，不要输出 Markdown 或解释。
 3. 调用方会在 data_inventory 中提供对用户文件或文件夹的只读勘察结果。必须先使用其中的真实数据集路径、几何类型、要素数、范围和坐标系自行推断输入角色；普通文件夹绝不能直接作为要素类或栅格参数。
 4. params 必须使用工具清单中的官方参数名。不得编造工具或参数。

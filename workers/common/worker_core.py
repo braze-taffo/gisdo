@@ -24,6 +24,17 @@ PROTOCOL_VERSION = 1
 # 白名单须与规划侧暴露的工具清单一致；cartography 支持制图类任务
 # （导出 PNG/PPP X 的前置制图步骤）。
 ALLOWED_TOOLBOXES = ("management", "analysis", "conversion", "cartography")
+
+# 与 Rust 端 safety 注册表同准则：Delete 族/TruncateTable 没有输出参数
+# 但会销毁输入数据。write_started=True 让取消/失败时正确标记 uncertain。
+DESTRUCTIVE_TOOL_NAMES = ("TruncateTable",)
+
+
+def is_destructive_tool(tool):
+    tool_name = to_text(tool or "").rsplit(".", 1)[-1]
+    return tool_name.startswith("Delete") or tool_name in DESTRUCTIVE_TOOL_NAMES
+
+
 CUSTOM_TOOLS = (
     "inspect_aprx", "inspect_mxd", "inspect_gdb", "package_project", "verify_png"
 )
@@ -700,7 +711,9 @@ def execute_step(arcpy, runtime_kind, request_id, step):
             toolbox, tool_name, params, outputs, has_output_param = validate_official_step(arcpy, step)
             emit({"type": "progress", "request_id": request_id, "step_id": step_id, "percent": 5.0, "message": "validation complete"})
             arcpy.env.overwriteOutput = False
-            write_started = bool(outputs) or has_output_param
+            write_started = (
+                bool(outputs) or has_output_param or is_destructive_tool(step.get("tool"))
+            )
             ensure_output_parents(outputs)
             function = getattr(getattr(arcpy, toolbox), tool_name)
             tool_result = function(**params)

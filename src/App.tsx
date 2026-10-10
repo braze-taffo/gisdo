@@ -184,7 +184,7 @@ function PlanCard({ plan, hash, taskId }: { plan: TaskPlan; hash: string; taskId
     catch (reason) { setError(String(reason)); }
     finally { setBusy(false); }
   }
-  return <Card className="border-accent/25 bg-accent/[.04] p-4 shadow-none"><div className="flex items-start justify-between"><div><div className="text-xs font-semibold text-accent">请确认处理方案</div><div className="mt-1 text-[11px] text-fg-3">共 {plan.steps.length} 个处理步骤</div></div><ShieldCheck className="h-4 w-4 text-accent" /></div><div className="mt-4 space-y-2">{plan.steps.map((step, index) => <div key={step.id} className="flex gap-3 rounded-lg bg-fg/[.04] p-2.5"><span className={cn("grid h-5 w-5 shrink-0 place-items-center rounded-md bg-fg/[.07] text-[11px] font-medium text-fg-2", stepStates[step.id]?.status === "completed" && "bg-success-subtle text-success")}><span className="grid place-items-center">{stepStates[step.id]?.status === "completed" ? <Check className="h-3 w-3" /> : index + 1}</span></span><div className="min-w-0 flex-1"><div className="truncate text-xs font-medium text-fg">{toolLabel(step.tool)}</div><div className="mt-0.5 text-[11px] tracking-wide text-fg-3">{step.stage ? `${step.stage} · ` : ""}{stepStateLabel(stepStates[step.id]?.status ?? "pending")}</div>{stepParamPreview(step.params)}</div></div>)}</div>{plan.expected_outputs.length > 0 && <div className="mt-4 rounded-lg border border-line/70 bg-surface p-2.5 text-[11px] leading-5 text-fg-2">{plan.expected_outputs.map((path) => <div key={path} title={path}>{shortPath(path, 38)}</div>)}</div>}{error && <Alert tone="error" className="mt-3">{error}</Alert>}<Button className="mt-4 w-full" disabled={busy} onClick={() => void approve()}>{busy ? "正在确认…" : <><Check className="h-4 w-4" />确认并执行</>}</Button></Card>;
+  return <Card className="border-accent/25 bg-accent/[.04] p-4 shadow-none"><div className="flex items-start justify-between"><div><div className="text-xs font-semibold text-accent">请确认处理方案</div><div className="mt-1 text-[11px] text-fg-3">共 {plan.steps.length} 个处理步骤</div></div><ShieldCheck className="h-4 w-4 text-accent" /></div><div className="mt-4 space-y-2">{plan.steps.map((step, index) => <div key={step.id} className="flex gap-3 rounded-lg bg-fg/[.04] p-2.5"><span className={cn("grid h-5 w-5 shrink-0 place-items-center rounded-md bg-fg/[.07] text-[11px] font-medium text-fg-2", stepStates[step.id]?.status === "completed" && "bg-success-subtle text-success")}><span className="grid place-items-center">{stepStates[step.id]?.status === "completed" ? <Check className="h-3 w-3" /> : index + 1}</span></span><div className="min-w-0 flex-1"><div className="flex items-center gap-1.5"><span className={cn("truncate text-xs font-medium", isDestructiveTool(step.tool) ? "text-warning" : "text-fg")}>{toolLabel(step.tool)}</span>{isDestructiveTool(step.tool) && <span className="shrink-0 rounded bg-warning-subtle px-1.5 py-0.5 text-[10px] font-medium text-warning">删除</span>}</div><div className="mt-0.5 text-[11px] tracking-wide text-fg-3">{step.stage ? `${step.stage} · ` : ""}{stepStateLabel(stepStates[step.id]?.status ?? "pending")}</div>{stepParamPreview(step.params)}</div></div>)}</div>{plan.expected_outputs.length > 0 && <div className="mt-4 rounded-lg border border-line/70 bg-surface p-2.5 text-[11px] leading-5 text-fg-2">{plan.expected_outputs.map((path) => <div key={path} title={path}>{shortPath(path, 38)}</div>)}</div>}{error && <Alert tone="error" className="mt-3">{error}</Alert>}<Button className="mt-4 w-full" disabled={busy} onClick={() => void approve()}>{busy ? "正在确认…" : <><Check className="h-4 w-4" />确认并执行</>}</Button></Card>;
 }
 
 /** 展示每个步骤的输入/输出参数摘要：用户确认前必须能看到将要处理的具体数据。 */
@@ -225,7 +225,14 @@ function toolLabel(tool: string) {
   if (name.includes("copy") || name.includes("export")) return "导出结果";
   if (name.includes("inspect")) return "检查数据";
   if (name.includes("package")) return "打包项目";
+  if (isDestructiveTool(tool)) return "删除数据";
   return tool;
+}
+
+/** 与 Rust safety 注册表同准则：删除族/TruncateTable 在确认卡上要显眼。 */
+function isDestructiveTool(tool: string) {
+  const name = tool.split(".").pop()?.toLowerCase() ?? tool.toLowerCase();
+  return name.startsWith("delete") || name === "truncatetable";
 }
 
 function stepStateLabel(status: string) {

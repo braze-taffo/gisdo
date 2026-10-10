@@ -178,3 +178,21 @@ def test_datatype_matching_is_bilingual_and_exact():
     finally:
         sys.path.remove(common)
 
+
+def test_destructive_tools_are_detected_for_uncertain_semantics():
+    # 删除类工具没有输出参数，但取消/失败时必须按“写已开始”分类；
+    # 与 Rust 端 safety 注册表同一套名单。
+    common = os.path.join(ROOT, "workers", "common")
+    sys.path.insert(0, common)
+    try:
+        import worker_core
+        for tool in (
+            "management.Delete", "management.DeleteFeatures", "management.DeleteRows",
+            "TruncateTable", "management.TruncateTable",
+        ):
+            assert worker_core.is_destructive_tool(tool), tool
+        for tool in ("analysis.Buffer", "management.Project", "conversion.FeaturesToJSON", ""):
+            assert not worker_core.is_destructive_tool(tool), tool
+    finally:
+        sys.path.remove(common)
+

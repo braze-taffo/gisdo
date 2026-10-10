@@ -13,7 +13,8 @@ use tokio_util::sync::CancellationToken;
 use crate::OrchestratorError;
 
 /// 写入类计划是否需要用户确认。ConfirmWrites 模式下读写属性以
-/// 工具注册表为准，未知工具按写入处理（宁可多问一次）。
+/// 工具注册表为准，未知工具按写入处理（宁可多问一次）；
+/// 破坏性工具（Delete 族）虽无输出参数，也必须确认。
 pub fn needs_plan_confirmation(
     plan: &TaskPlan,
     registry: &ToolRegistry,
@@ -22,10 +23,10 @@ pub fn needs_plan_confirmation(
     match autonomy {
         AutonomyMode::Autonomous => false,
         AutonomyMode::ConfirmEveryStep => !plan.steps.is_empty(),
-        AutonomyMode::ConfirmWrites => plan
-            .steps
-            .iter()
-            .any(|step| registry.is_write(&step.tool).unwrap_or(true)),
+        AutonomyMode::ConfirmWrites => plan.steps.iter().any(|step| {
+            registry.is_write(&step.tool).unwrap_or(true)
+                || registry.is_destructive(&step.tool).unwrap_or(false)
+        }),
     }
 }
 
@@ -267,6 +268,43 @@ mod tests {
             &read_plan,
             &registry,
             AutonomyMode::ConfirmEveryStep
+        ));
+    }
+
+    #[test]
+    fn destructive_steps_force_confirmation_in_confirm_writes() {
+        use gisdo_safety::ToolSpec;
+        let registry = ToolRegistry::new([ToolSpec {
+            name: "management.Delete".into(),
+            runtimes: vec![RuntimeKind::Pro],
+            required_params: vec!["in_data".into()],
+            input_params: vec!["in_data".into()],
+            output_params: vec![],
+            write: false,
+            destructive: true,
+            default_validation: ValidationPolicy::None,
+        }]);
+        let delete_plan = plan(vec![PlanStep {
+            id: "del".into(),
+            stage: None,
+            requirement_refs: vec![],
+            runtime: RuntimeKind::Pro,
+            tool: "management.Delete".into(),
+            params: json!({"in_data": "C:\\tmp\\scratch.gdb"}),
+            depends_on: vec![],
+            validation: ValidationPolicy::None,
+        }]);
+        // Delete 无输出参数（write=false），但破坏性标记必须让它
+        // 在 ConfirmWrites 模式下同样要求确认。
+        assert!(needs_plan_confirmation(
+            &delete_plan,
+            &registry,
+            AutonomyMode::ConfirmWrites
+        ));
+        assert!(!needs_plan_confirmation(
+            &delete_plan,
+            &registry,
+            AutonomyMode::Autonomous
         ));
     }
 }
