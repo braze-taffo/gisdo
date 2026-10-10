@@ -1,0 +1,499 @@
+//! 编排器全循环集成测试：fake Planner/Backend/Reporter 驱动完整状态机。
+//!
+//! 覆盖：规划→确认→执行→汇报、needs_input、replan、取消、哈希不匹配、
+//! 写中失败 Uncertain 分类。这些是修改协议/门禁/执行语义时的回归网。
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
+use std::time::Duration;
+
+use gisdo_domain::{
+    AutonomyMode, PlanOutcome, PlanStep, RuntimeKind, TaskPlan, TaskStatus, ValidationPolicy,
+};
+use gisdo_orchestrator::{
+    ExecutionBackend, Orchestrator, OrchestratorError, OrchestratorEvent, PlannedOutcome, Planner,
+    ReportedOutput, Reporter,
+};
+use gisdo_safety::ToolRegistry;
+use gisdo_worker_client::WorkerError;
+use serde_json::{Value, json};
+use tokio::sync::{Mutex, broadcast};
+use uuid::Uuid;
+
+// ---------- fakes ----------
+
+struct FakePlanner {
+    outcomes: Mutex<VecDeque<PlannedOutcome>>,
+}
+
+impl FakePlanner {
+    fn new(outcomes: Vec<PlannedOutcome>) -> Self {
+        Self {
+            outcomes: Mutex::new(outcomes.into()),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+impl Planner for FakePlanner {
+    async fn create_plan(&self, _context: &Value) -> Result<PlannedOutcome, OrchestratorError> {
+        let mut outcomes = self.outcomes.lock().await;
+        // 队列耗尽时复用最后一个结果，模拟稳定重规划。
+        let index = if outcomes.is_empty() { 0 } else { 0 };
+        if outcomes.is_empty() {
+            return Err(OrchestratorError::Backend(
+                "planner outcomes exhausted".into(),
+            ));
+        }
+        Ok(outcomes.remove(index).expect("non-empty"))
+    }
+}
+
+#[derive(Default)]
+struct FakeBackend {
+    executed: Mutex<Vec<String>>,
+    /// step_id -> (message, write_started, severe)
+    fail_on: Mutex<HashMap<String, (String, bool, bool)>>,
+}
+
+impl FakeBackend {
+    fn fail_on(step_id: &str, message: &str, write_started: bool, severe: bool) -> Self {
+        Self {
+            executed: Mutex::new(Vec::new()),
+            fail_on: Mutex::new(
+                [(
+                    step_id.to_string(),
+                    (message.to_string(), write_started, severe),
+                )]
+                .into(),
+            ),
+        }
+    }
+
+    async fn executed_ids(&self) -> Vec<String> {
+        self.executed.lock().await.clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl ExecutionBackend for FakeBackend {
+    async fn inspect_paths(
+        &self,
+        _runtime: RuntimeKind,
+        _task_id: Uuid,
+        _roots: Vec<std::path::PathBuf>,
+    ) -> Result<Value, OrchestratorError> {
+        Ok(json!({"dataset_count": 0, "datasets": []}))
+    }
+
+    async fn execute_group(
+        &self,
+        _runtime: RuntimeKind,
+        _task_id: Uuid,
+        _hash: &str,
+        steps: Vec<PlanStep>,
+    ) -> Result<Vec<Value>, OrchestratorError> {
+        let mut results = Vec::new();
+        for step in &steps {
+            // 失败注入是一次性的：只让首次执行失败，replan 后放行。
+            if let Some((message, write_started, severe)) =
+                self.fail_on.lock().await.remove(&step.id)
+            {
+                return Err(OrchestratorError::Worker(WorkerError::Execution {
+                    message,
+                    write_started,
+                    severe,
+                }));
+            }
+            self.executed.lock().await.push(step.id.clone());
+            results.push(json!({"ok": true, "outputs": []}));
+        }
+        Ok(results)
+    }
+
+    async fn cancel(&self, _runtime: RuntimeKind) {}
+}
+
+struct FakeReporter;
+
+#[async_trait::async_trait]
+impl Reporter for FakeReporter {
+    async fn report(
+        &self,
+        _summary: &Value,
+        _emit: &(dyn Fn(String) + Send + Sync),
+    ) -> Result<ReportedOutput, OrchestratorError> {
+        Ok(ReportedOutput {
+            text: "fake-report".into(),
+            metrics: None,
+        })
+    }
+}
+
+// ---------- helpers ----------
+
+fn outcome(plan: TaskPlan) -> PlannedOutcome {
+    PlannedOutcome {
+        outcome: PlanOutcome::Ready { plan },
+        metrics: None,
+    }
+}
+
+fn needs_input(question: &str) -> PlannedOutcome {
+    PlannedOutcome {
+        outcome: PlanOutcome::NeedsInput {
+            question: question.into(),
+            options: vec![],
+        },
+        metrics: None,
+    }
+}
+
+/// 单写步骤计划；ConfirmWrites 模式下会要求确认。
+fn write_plan(dir: &std::path::Path, step_id: &str) -> TaskPlan {
+    TaskPlan {
+        version: 1,
+        id: Uuid::new_v4(),
+        goal: "integration".into(),
+        expected_outputs: vec![],
+        steps: vec![PlanStep {
+            id: step_id.into(),
+            stage: None,
+            requirement_refs: vec![],
+            runtime: RuntimeKind::Native,
+            tool: "test.write".into(),
+            params: json!({"output": dir.join("out.bin")}),
+            depends_on: vec![],
+            validation: ValidationPolicy::None,
+        }],
+    }
+}
+
+fn write_registry() -> Arc<ToolRegistry> {
+    use gisdo_safety::ToolSpec;
+    Arc::new(ToolRegistry::new([ToolSpec {
+        name: "test.write".into(),
+        runtimes: vec![RuntimeKind::Native],
+        required_params: vec!["output".into()],
+        input_params: vec![],
+        output_params: vec!["output".into()],
+        write: true,
+        destructive: false,
+        default_validation: ValidationPolicy::None,
+    }]))
+}
+
+fn orchestrator(
+    planner: FakePlanner,
+    backend: FakeBackend,
+    registry: Arc<ToolRegistry>,
+) -> (
+    Arc<Orchestrator<FakePlanner, FakeBackend, FakeReporter>>,
+    broadcast::Receiver<OrchestratorEvent>,
+    Arc<FakeBackend>,
+) {
+    let backend = Arc::new(backend);
+    let orchestrator = Orchestrator::new(
+        Arc::new(planner),
+        backend.clone(),
+        Arc::new(FakeReporter),
+        registry,
+        AutonomyMode::ConfirmWrites,
+    );
+    let events = orchestrator.subscribe();
+    (orchestrator, events, backend)
+}
+
+async fn wait_status(
+    orchestrator: &Orchestrator<FakePlanner, FakeBackend, FakeReporter>,
+    task_id: Uuid,
+    predicate: impl Fn(&TaskStatus) -> bool,
+) -> TaskStatus {
+    for _ in 0..200 {
+        if let Some(record) = orchestrator.get_task(task_id).await
+            && predicate(&record.status)
+        {
+            return record.status;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    let status = orchestrator
+        .get_task(task_id)
+        .await
+        .map(|record| record.status)
+        .unwrap_or(TaskStatus::Failed);
+    panic!("状态等待超时，最后状态 {status:?}")
+}
+
+async fn next_event(
+    events: &mut broadcast::Receiver<OrchestratorEvent>,
+    timeout: Duration,
+) -> OrchestratorEvent {
+    tokio::time::timeout(timeout, events.recv())
+        .await
+        .expect("事件等待超时")
+        .expect("事件通道关闭")
+}
+
+async fn next_event_matching(
+    events: &mut broadcast::Receiver<OrchestratorEvent>,
+    timeout: Duration,
+    predicate: impl Fn(&OrchestratorEvent) -> bool,
+) -> OrchestratorEvent {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let event = tokio::time::timeout(remaining, events.recv())
+            .await
+            .expect("事件等待超时")
+            .expect("事件通道关闭");
+        if predicate(&event) {
+            return event;
+        }
+    }
+}
+
+#[tokio::test]
+async fn happy_path_plan_approve_execute_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = write_registry();
+    let (orchestrator, mut events, backend) = orchestrator(
+        FakePlanner::new(vec![outcome(write_plan(dir.path(), "s1"))]),
+        FakeBackend::default(),
+        registry,
+    );
+    let task_id = orchestrator
+        .start_task(None, "goal".into(), json!({"goal":"goal"}))
+        .await;
+
+    // ConfirmWrites：写入计划必须先到 AwaitingApproval，未经确认不得执行。
+    let event = next_event_matching(&mut events, Duration::from_secs(5), |event| {
+        matches!(event, OrchestratorEvent::PlanReady { .. })
+    })
+    .await;
+    let (plan_hash, plan) = match &event {
+        OrchestratorEvent::PlanReady {
+            plan_hash, plan, ..
+        } => (plan_hash.clone(), plan.clone()),
+        other => panic!("期望 PlanReady，实际 {other:?}"),
+    };
+    assert_eq!(backend.executed_ids().await, Vec::<String>::new());
+
+    orchestrator.approve_plan(task_id, plan_hash).await.unwrap();
+    let status = wait_status(&orchestrator, task_id, |status| {
+        matches!(status, TaskStatus::Completed | TaskStatus::Failed)
+    })
+    .await;
+    assert_eq!(status, TaskStatus::Completed);
+    assert_eq!(backend.executed_ids().await, vec!["s1".to_string()]);
+
+    let event = next_event_matching(&mut events, Duration::from_secs(5), |event| {
+        matches!(event, OrchestratorEvent::TaskCompleted { .. })
+    })
+    .await;
+    match event {
+        OrchestratorEvent::TaskCompleted {
+            report, results, ..
+        } => {
+            assert_eq!(report, "fake-report");
+            assert_eq!(results.len(), 1);
+        }
+        other => panic!("期望 TaskCompleted，实际 {other:?}"),
+    }
+    // 确认前泄露的计划字段应与确认时一致（前端展示即所执行）。
+    assert_eq!(plan.steps.len(), 1);
+}
+
+#[tokio::test]
+async fn needs_input_then_answer_completes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (orchestrator, mut events, _backend) = orchestrator(
+        FakePlanner::new(vec![
+            needs_input("缓冲距离是多少？"),
+            outcome(write_plan(dir.path(), "s1")),
+        ]),
+        FakeBackend::default(),
+        write_registry(),
+    );
+    let task_id = orchestrator
+        .start_task(None, "goal".into(), json!({"goal":"goal"}))
+        .await;
+
+    let event = next_event_matching(&mut events, Duration::from_secs(5), |event| {
+        matches!(event, OrchestratorEvent::TaskQuestion { .. })
+    })
+    .await;
+    assert!(matches!(event, OrchestratorEvent::TaskQuestion { .. }));
+
+    orchestrator
+        .answer_question(task_id, "500 米".into())
+        .await
+        .unwrap();
+    let event = next_event_matching(&mut events, Duration::from_secs(5), |event| {
+        matches!(event, OrchestratorEvent::PlanReady { .. })
+    })
+    .await;
+    let plan_hash = match &event {
+        OrchestratorEvent::PlanReady { plan_hash, .. } => plan_hash.clone(),
+        other => panic!("期望 PlanReady，实际 {other:?}"),
+    };
+    orchestrator.approve_plan(task_id, plan_hash).await.unwrap();
+    let status = wait_status(&orchestrator, task_id, |status| {
+        matches!(status, TaskStatus::Completed | TaskStatus::Failed)
+    })
+    .await;
+    assert_eq!(status, TaskStatus::Completed);
+}
+
+#[tokio::test]
+async fn pre_write_failure_replans_once_then_completes() {
+    let dir = tempfile::tempdir().unwrap();
+    let plan = write_plan(dir.path(), "s1");
+    // replan 后仍要过校验：两次计划内容一致即可（fake backend 不产文件）。
+    let (orchestrator, mut events, backend) = orchestrator(
+        FakePlanner::new(vec![outcome(plan.clone()), outcome(plan)]),
+        FakeBackend::fail_on("s1", "transient", false, false),
+        write_registry(),
+    );
+    let task_id = orchestrator
+        .start_task(None, "goal".into(), json!({"goal":"goal"}))
+        .await;
+
+    // 第一次确认。
+    let event = next_event_matching(&mut events, Duration::from_secs(5), |event| {
+        matches!(event, OrchestratorEvent::PlanReady { .. })
+    })
+    .await;
+    let hash = match &event {
+        OrchestratorEvent::PlanReady { plan_hash, .. } => plan_hash.clone(),
+        other => panic!("期望 PlanReady，实际 {other:?}"),
+    };
+    orchestrator.approve_plan(task_id, hash).await.unwrap();
+
+    // 写前失败触发重规划：第二次确认后成功。
+    let event = next_event_matching(&mut events, Duration::from_secs(5), |event| {
+        matches!(event, OrchestratorEvent::PlanReady { .. })
+    })
+    .await;
+    let hash = match &event {
+        OrchestratorEvent::PlanReady { plan_hash, .. } => plan_hash.clone(),
+        other => panic!("期望 replan 后再次 PlanReady，实际 {other:?}"),
+    };
+    orchestrator.approve_plan(task_id, hash).await.unwrap();
+
+    let status = wait_status(&orchestrator, task_id, |status| {
+        matches!(status, TaskStatus::Completed | TaskStatus::Failed)
+    })
+    .await;
+    assert_eq!(status, TaskStatus::Completed);
+    // 首次尝试被失败注入拦截（未计入 executed），replan 后成功执行一次。
+    assert_eq!(backend.executed_ids().await, vec!["s1".to_string()]);
+}
+
+#[tokio::test]
+async fn cancel_while_awaiting_approval_ends_cancelled_without_failure_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let (orchestrator, mut events, _backend) = orchestrator(
+        FakePlanner::new(vec![outcome(write_plan(dir.path(), "s1"))]),
+        FakeBackend::default(),
+        write_registry(),
+    );
+    let task_id = orchestrator
+        .start_task(None, "goal".into(), json!({"goal":"goal"}))
+        .await;
+    let event = next_event_matching(&mut events, Duration::from_secs(5), |event| {
+        matches!(event, OrchestratorEvent::PlanReady { .. })
+    })
+    .await;
+    assert!(matches!(event, OrchestratorEvent::PlanReady { .. }));
+
+    orchestrator.cancel_task(task_id).await.unwrap();
+    let status = wait_status(&orchestrator, task_id, |status| {
+        matches!(
+            status,
+            TaskStatus::Cancelled | TaskStatus::Failed | TaskStatus::Uncertain
+        )
+    })
+    .await;
+    assert_eq!(status, TaskStatus::Cancelled);
+
+    // 纯取消不补发 TaskFailed（前端依赖此约定）。
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(event, OrchestratorEvent::TaskFailed { .. }),
+            "纯取消不应发 TaskFailed: {event:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn wrong_hash_is_rejected_and_fails_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let (orchestrator, mut events, backend) = orchestrator(
+        FakePlanner::new(vec![outcome(write_plan(dir.path(), "s1"))]),
+        FakeBackend::default(),
+        write_registry(),
+    );
+    let task_id = orchestrator
+        .start_task(None, "goal".into(), json!({"goal":"goal"}))
+        .await;
+    let event = next_event_matching(&mut events, Duration::from_secs(5), |event| {
+        matches!(event, OrchestratorEvent::PlanReady { .. })
+    })
+    .await;
+    assert!(matches!(event, OrchestratorEvent::PlanReady { .. }));
+
+    orchestrator
+        .approve_plan(task_id, "deadbeef".into())
+        .await
+        .unwrap();
+    let status = wait_status(&orchestrator, task_id, |status| {
+        matches!(status, TaskStatus::Failed)
+    })
+    .await;
+    assert_eq!(status, TaskStatus::Failed);
+    assert_eq!(backend.executed_ids().await, Vec::<String>::new());
+}
+
+#[tokio::test]
+async fn write_started_failure_marks_task_uncertain() {
+    let dir = tempfile::tempdir().unwrap();
+    let (orchestrator, mut events, _backend) = orchestrator(
+        FakePlanner::new(vec![outcome(write_plan(dir.path(), "s1"))]),
+        FakeBackend::fail_on("s1", "crashed mid-write", true, true),
+        write_registry(),
+    );
+    let task_id = orchestrator
+        .start_task(None, "goal".into(), json!({"goal":"goal"}))
+        .await;
+    let event = next_event_matching(&mut events, Duration::from_secs(5), |event| {
+        matches!(event, OrchestratorEvent::PlanReady { .. })
+    })
+    .await;
+    let hash = match &event {
+        OrchestratorEvent::PlanReady { plan_hash, .. } => plan_hash.clone(),
+        other => panic!("期望 PlanReady，实际 {other:?}"),
+    };
+    orchestrator.approve_plan(task_id, hash).await.unwrap();
+
+    let status = wait_status(&orchestrator, task_id, |status| {
+        matches!(status, TaskStatus::Uncertain | TaskStatus::Failed)
+    })
+    .await;
+    assert_eq!(status, TaskStatus::Uncertain);
+
+    // Uncertain 必须携带不确定产物清单。
+    let event = next_event_matching(&mut events, Duration::from_secs(5), |event| {
+        matches!(event, OrchestratorEvent::TaskFailed { .. })
+    })
+    .await;
+    match event {
+        OrchestratorEvent::TaskFailed {
+            uncertain_outputs, ..
+        } => {
+            assert_eq!(uncertain_outputs.len(), 1);
+        }
+        other => panic!("期望 TaskFailed，实际 {other:?}"),
+    }
+}
