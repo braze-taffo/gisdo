@@ -196,3 +196,62 @@ def test_destructive_tools_are_detected_for_uncertain_semantics():
     finally:
         sys.path.remove(common)
 
+
+
+def test_protocol_survives_native_stdout_pollution():
+    # 审查 H8：native 层直写 fd 1 的内容必须只进 stderr，协议通道不受污染。
+    environment = dict(os.environ)
+    environment["GISDO_WORKER_FAKE_ARCPY"] = "1"
+    environment["GISDO_WORKER_TEST_WRITE_STDOUT"] = "1"
+    process = subprocess.Popen(
+        [sys.executable, "-u", os.path.join(ROOT, "workers", "pro", "worker_server.py")],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=environment,
+    )
+    try:
+        ready = send(process, {"type": "hello", "protocol": 1})
+        assert ready["type"] == "ready", ready
+        inspected = send(process, {
+            "type": "inspect_paths", "request_id": "x",
+            "roots": [], "max_items": 5,
+        })
+        assert inspected["type"] == "inspection_completed"
+        send(process, {"type": "shutdown"})
+        assert process.wait(timeout=5) == 0
+        assert b"native noise" in process.stderr.read(), "脏数据应被重定向到 stderr"
+    finally:
+        if process.poll() is None:
+            process.kill()
+
+
+def test_severe_classification_spares_routine_gp_failures():
+    # 审查 M2：arcpy.ExecuteError 与预期校验失败不回收 worker；
+    # 未知异常仍按 severe 处理。
+    common = os.path.join(ROOT, "workers", "common")
+    sys.path.insert(0, common)
+    try:
+        import worker_core
+
+        class WithExecuteError(object):
+            class ExecuteError(Exception):
+                pass
+
+        arcpy_like = WithExecuteError()
+        assert not worker_core.severe_failure(arcpy_like, arcpy_like.ExecuteError("locked"))
+        assert not worker_core.severe_failure(arcpy_like, worker_core.ProtocolError("bad"))
+        assert not worker_core.severe_failure(arcpy_like, ValueError("bad value"))
+        assert worker_core.severe_failure(arcpy_like, KeyError("unknown"))
+        # FakeArcpy 没有 ExecuteError 属性：未知异常仍 severe。
+        assert worker_core.severe_failure(
+            worker_core.FakeArcpy(), RuntimeError("unexpected")
+        )
+        # 输出未创建现在是 ProtocolError（可恢复）。
+        try:
+            worker_core.validate_output(worker_core.FakeArcpy(), "no-such-path", "dataset")
+            raised = None
+        except worker_core.ProtocolError:
+            raised = "protocol"
+        except RuntimeError:
+            raised = "runtime"
+        assert raised == "protocol", raised
+    finally:
+        sys.path.remove(common)

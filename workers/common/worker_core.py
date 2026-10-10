@@ -149,11 +149,37 @@ def to_text(value):
         return type(u"")(value)
 
 
+# 协议输出通道。main() 启动时由 isolate_native_stdout() 填充；
+# 为空时回退到 sys.stdout（单元测试直接调函数的场景）。
+_PROTOCOL = None
+
+
+def isolate_native_stdout():
+    """把协议通道与进程 stdout 分离。
+
+    ArcPy/native 层（许可组件、投影引擎）可能直写 fd 1，一行脏数据就会让
+    Rust 侧协议解析报废整个运行时。必须在 import arcpy 之前执行：dup 出
+    真实 stdout 作为协议通道，再让 fd 1 指向 stderr（Rust 已把 stderr 泵进
+    日志），此后一切 native 层输出只污染日志而不破坏协议。
+    """
+    global _PROTOCOL
+    try:
+        protocol_fd = os.dup(1)
+        os.dup2(2, 1)
+        _PROTOCOL = os.fdopen(protocol_fd, "wb", 0)
+    except Exception as error:
+        _PROTOCOL = None
+        try:
+            stderr("stdout isolation failed, protocol falls back to fd 1: %s" % error)
+        except Exception:
+            pass
+
+
 def emit(record):
     payload = json.dumps(record, ensure_ascii=False, separators=(",", ":"))
     if not isinstance(payload, bytes):
         payload = payload.encode("utf-8")
-    stream = getattr(sys.stdout, "buffer", sys.stdout)
+    stream = _PROTOCOL if _PROTOCOL is not None else getattr(sys.stdout, "buffer", sys.stdout)
     stream.write(payload + b"\n")
     stream.flush()
 
@@ -586,7 +612,9 @@ def discover_paths(arcpy, roots, max_items):
 def validate_output(arcpy, path, policy):
     record = {"path": path, "exists": bool(arcpy.Exists(path) or os.path.exists(path))}
     if not record["exists"]:
-        raise RuntimeError("declared output was not created: %s" % path)
+        # 预期中的校验失败（工具跑完但产物缺失），进程状态由 cleanup_arcpy
+        # 清理后可继续服务，不算 severe。
+        raise ProtocolError("declared output was not created: %s" % path)
     if policy == "none":
         return record
     if policy == "png":
@@ -697,6 +725,21 @@ def cleanup_arcpy(arcpy):
     gc.collect()
 
 
+def severe_failure(arcpy, error):
+    """例行 GP 失败不算 severe：回收 worker 意味着重付 10-20s ArcPy 冷启动。
+
+    ProtocolError/ValueError 是预期校验失败；arcpy.ExecuteError 是工具运行期
+    失败（数据锁、非法 SQL 等），进程经 cleanup_arcpy 清理后可继续服务。
+    只有未知异常才按严重处理交给 Rust 回收。
+    """
+    if isinstance(error, (ProtocolError, ValueError)):
+        return False
+    execute_error = getattr(arcpy, "ExecuteError", None)
+    if execute_error is not None and isinstance(error, execute_error):
+        return False
+    return True
+
+
 def execute_step(arcpy, runtime_kind, request_id, step):
     step_id = step.get("id") or "unknown"
     emit({"type": "step_started", "request_id": request_id, "step_id": step_id})
@@ -730,7 +773,7 @@ def execute_step(arcpy, runtime_kind, request_id, step):
             "type": "error", "request_id": request_id, "step_id": step_id,
             "code": type(error).__name__, "message": to_text(error),
             "write_started": write_started,
-            "severe": not isinstance(error, (ProtocolError, ValueError)),
+            "severe": severe_failure(arcpy, error),
         })
         raise
     finally:
@@ -795,6 +838,10 @@ def serve(runtime_kind):
 
 
 def main(runtime_kind):
+    isolate_native_stdout()
+    if os.environ.get("GISDO_WORKER_TEST_WRITE_STDOUT") == "1":
+        # 测试钩子：隔离后向 fd 1 写脏数据，验证协议通道不受污染。
+        os.write(1, b"native noise\n")
     try:
         return serve(runtime_kind)
     except Exception as error:
