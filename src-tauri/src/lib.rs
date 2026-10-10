@@ -21,6 +21,8 @@ use uuid::Uuid;
 
 type LiveOrchestrator = Orchestrator<LlmPlanner, WorkerSupervisor, LlmClient>;
 
+mod runtimes;
+
 struct AppState {
     database: Mutex<Database>,
     workers: Arc<WorkerSupervisor>,
@@ -373,36 +375,16 @@ async fn discover_runtimes(state: State<'_, AppState>) -> Result<Vec<RuntimeConf
         .await
         .load_settings()
         .map_err(command_error)?;
-    let candidates = [
-        (RuntimeKind::Pro, settings.modern_python),
-        (
-            RuntimeKind::Pro,
-            r"C:\Program Files\GeoScene\Pro\bin\Python\envs\arcgispro-py3\python.exe".into(),
-        ),
-        (
-            RuntimeKind::Pro,
-            r"C:\Program Files\ArcGIS\Pro\bin\Python\envs\arcgispro-py3\python.exe".into(),
-        ),
-        (RuntimeKind::Arcmap, settings.arcmap_python),
-        (
-            RuntimeKind::Arcmap,
-            r"C:\Python27\ArcGIS10.8\python.exe".into(),
-        ),
-        (
-            RuntimeKind::Arcmap,
-            r"C:\Python27\ArcGIS10.7\python.exe".into(),
-        ),
-    ];
-    let mut seen = std::collections::BTreeSet::new();
+    // 发现顺序：设置路径 > 注册表（ArcGISPro / Desktop10.x）> 安装惯例扫描
+    //（详见 runtimes 模块）；每个候选都实际拉起一次 --version 验证。
     let mut runtimes = Vec::new();
-    for (kind, candidate) in candidates {
-        if candidate.is_empty() || !seen.insert(candidate.to_lowercase()) {
-            continue;
-        }
-        let path = PathBuf::from(candidate);
-        if path.is_file() {
-            runtimes.push(probe_python(kind, path).await);
-        }
+    let candidates: Vec<_> = tokio::task::spawn_blocking(move || {
+        runtimes::candidate_paths(&settings.modern_python, &settings.arcmap_python)
+    })
+    .await
+    .map_err(command_error)?;
+    for (kind, path) in candidates {
+        runtimes.push(probe_python(kind, path).await);
     }
     Ok(runtimes)
 }

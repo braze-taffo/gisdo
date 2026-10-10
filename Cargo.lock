@@ -1339,6 +1339,7 @@ dependencies = [
  "gisdo-safety",
  "gisdo-storage",
  "gisdo-worker-client",
+ "glob",
  "serde",
  "serde_json",
  "tauri",
@@ -1347,6 +1348,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+ "winreg",
 ]
 
 [[package]]

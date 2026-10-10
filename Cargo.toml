@@ -27,6 +27,7 @@ chrono = { version = "0.4", features = ["serde"] }
 directories = "6"
 encoding_rs = "0.8"
 futures-util = "0.3"
+glob = "0.3"
 hex = "0.4"
 keyring = { version = "3", features = ["windows-native"] }
 parking_lot = "0.12"
@@ -48,6 +49,7 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 url = "2"
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+winreg = "0.55"
 zip = { version = "8.6", default-features = false, features = ["deflate"] }
 
 [profile.dev]
