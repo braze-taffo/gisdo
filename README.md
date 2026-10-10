@@ -54,6 +54,18 @@ python -m pytest -q tests\test_worker_protocol.py
 
 更详细的模块和状态流见 [docs/architecture.md](docs/architecture.md)。
 
+## ArcGIS 适配
+
+- 支持 ArcGIS Pro / GeoScene Pro（Python 3 + ArcPy）与 ArcMap Desktop 10.x（Python 2.7 + ArcPy）。运行时路径可在设置中手填，也可自动发现：注册表（`ESRI\ArcGISPro`、WOW6432Node 下的 `Desktop10.*`）加安装惯例扫描（`C:\Python27\ArcGIS*` 全系列、Pro/GeoScene 自带与克隆的 conda env）。
+- 内置 510 项官方工具清单来自中文版 ArcGIS Pro；英文版安装请在目标机器重新导出后重新打包：
+
+```powershell
+& "C:\Program Files\ArcGIS\Pro\bin\Python\envs\arcgispro-py3\python.exe" scripts\export_tool_inventory.py --output fixtures\arcgis_tool_inventory_510.json
+```
+
+- 工具读写分类与输入存在性校验的 datatype 规则在 Rust 与 Worker 两端保持中英双语一致；值表（Value Table）等值容器不会被误判为数据集。
+- 官方工具同时注册 Pro 与 ArcMap 运行时（Pairwise*/Export* 等 Pro 专属除外），单 ArcMap 机器也能规划 management/analysis/conversion/cartography。
+
 ## 已验证基准
 
 在 Pro Python 3.11.11 / ArcPy 11.5 上对 473,761 个广州建筑执行 `Project → Clip`：常驻 Worker 批量执行 48.9 秒，含首次 ArcPy 冷启动 72.6 秒；输出 3,913 个从化建筑，EPSG:4326、count 与 extent 均和旧版 Golden 一致。结构化结果见 `fixtures/benchmark_20260811.json`。
