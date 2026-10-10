@@ -45,7 +45,7 @@ pub fn run() {
                 }
             }
             let settings = database.load_settings()?;
-            let inventory = include_str!("../../fixtures/arcgis_tool_inventory_510.json");
+            let inventory = include_str!("../../fixtures/arcgis_tool_inventory.json");
             let registry = Arc::new(ToolRegistry::builtin().with_arcgis_inventory(inventory)?);
             let workers = Arc::new(WorkerSupervisor::new(worker_configs(&settings, &app_root)));
             workers.set_engine(settings.execution_engine);

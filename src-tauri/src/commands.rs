@@ -81,15 +81,29 @@ pub async fn save_settings(
         .await
         .save_settings(&settings)
         .map_err(command_error)?;
-    state
-        .workers
-        .reconfigure(worker_configs(&settings, &state.app_root))
-        .await;
+    // 有在飞任务时不重配 Worker：reconfigure 会强杀执行中的进程树，
+    // retired 机制保得住编排器却保不住 Worker（审查 H7）。
+    // 新的 Python 路径推迟到下次保存（无任务时）或重启生效。
+    let mut tasks_active = false;
+    for orchestrator in live_orchestrators(&state).await {
+        if orchestrator.has_active_tasks().await {
+            tasks_active = true;
+            break;
+        }
+    }
     state.workers.set_engine(settings.execution_engine);
-    let workers = state.workers.clone();
-    tauri::async_runtime::spawn(async move {
-        workers.prewarm().await;
-    });
+    if tasks_active {
+        tracing::warn!("有在飞任务，跳过 Worker 重配置；新路径将在下次保存或重启时生效");
+    } else {
+        state
+            .workers
+            .reconfigure(worker_configs(&settings, &state.app_root))
+            .await;
+        let workers = state.workers.clone();
+        tauri::async_runtime::spawn(async move {
+            workers.prewarm().await;
+        });
+    }
     rebuild_orchestrator(&app, &state, &settings).await?;
     Ok(settings)
 }
@@ -325,10 +339,17 @@ pub async fn get_task(
 
 #[tauri::command]
 pub async fn list_tasks(state: State<'_, AppState>) -> Result<Vec<TaskRecord>, String> {
-    Ok(match state.orchestrator.read().await.as_ref() {
-        Some(orchestrator) => orchestrator.list_tasks().await,
-        None => Vec::new(),
-    })
+    // 含 retired 实例：保存设置重建编排器后，在飞任务不能从列表消失。
+    let mut seen = std::collections::BTreeSet::new();
+    let mut tasks = Vec::new();
+    for orchestrator in live_orchestrators(&state).await {
+        for task in orchestrator.list_tasks().await {
+            if seen.insert(task.id) {
+                tasks.push(task);
+            }
+        }
+    }
+    Ok(tasks)
 }
 
 #[tauri::command]

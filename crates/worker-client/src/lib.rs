@@ -517,6 +517,11 @@ impl WorkerSupervisor {
                 let statuses = self.statuses.clone();
                 tokio::spawn(async move {
                     let mut slot = slot.lock().await;
+                    // 已有健康进程时绝不重启：WorkerProcess drop 会触发
+                    // KILL_ON_JOB_CLOSE，覆盖赋值等于杀掉在跑的 worker。
+                    if slot.process.is_some() {
+                        return;
+                    }
                     let runtime = slot.config.runtime;
                     let _ = statuses.send((runtime, WorkerStatus::Starting));
                     match WorkerProcess::start(slot.config.clone()).await {

@@ -209,6 +209,8 @@ def parameter_schema(arcpy, toolbox, tool_name):
             "direction": getattr(parameter, "direction", None),
             "required": getattr(parameter, "parameterType", None) == "Required",
             "datatype": getattr(parameter, "datatype", None),
+            # 派生输出是图层/视图等内存对象，不做绝对路径/存在性校验。
+            "derived": getattr(parameter, "parameterType", None) == "Derived",
         })
     return schema
 
@@ -218,18 +220,27 @@ def parameter_schema(arcpy, toolbox, tool_name):
 # "要素图层"），两套官方名必须同时收录。只做组件精确匹配，避免
 # "值表" 这类值容器被子串规则误判成数据集。
 PATH_LIKE_DATATYPES = frozenset([
-    u"address locator", u"building layer", u"building scene layer",
-    u"cad drawing dataset", u"catalog layer", u"compressed file",
-    u"data element", u"dataset", u"feature class", u"feature dataset",
+    u"3d object feature layer", u"address locator", u"annotation layer",
+    u"bim file workspace",
+    u"building layer", u"building scene layer", u"cad drawing dataset",
+    u"catalog layer", u"compressed file", u"data element", u"dataset",
+    u"dimension layer", u"feature class", u"feature dataset",
     u"feature layer", u"file", u"folder", u"geodata server",
-    u"geometric network", u"las dataset", u"las dataset layer", u"layer",
-    u"map", u"mosaic dataset", u"mosaic layer", u"network dataset",
-    u"network dataset layer", u"parcel fabric", u"parcel fabric layer",
-    u"raster band", u"raster catalog", u"raster dataset", u"raster layer",
+    u"geographic dataset", u"geometric network", u"group layer",
+    u"kml layer", u"las dataset", u"las dataset layer", u"layer",
+    u"layer file", u"map", u"mosaic dataset", u"mosaic layer",
+    u"network dataset", u"network dataset layer", u"parcel fabric",
+    u"parcel fabric layer", u"parcel layer", u"report", u"raster band",
+    u"raster catalog", u"raster dataset", u"raster layer",
     u"relationship class", u"scene layer", u"table", u"table view", u"tin",
     u"tin layer", u"toolbox", u"topology", u"topology layer",
-    u"trajectory layer", u"utility network", u"utility network layer",
+    u"trace network", u"trace network layer", u"trajectory layer",
+    u"terrain layer", u"utility network", u"utility network layer",
     u"voxel layer", u"workspace",
+    u"3d 对象要素图层", u"bim 文件工作空间", u"cad 工程图数据集",
+    u"kml 图层", u"报表", u"编组图层", u"地理数据集", u"图层文件",
+    u"地形图层", u"注记图层", u"尺寸注记图层", u"宗地图层",
+    u"适用于 arcmap 的宗地结构图层", u"追踪网络", u"追踪网络图层",
     u"要素图层", u"要素类", u"表视图", u"表", u"栅格数据集", u"栅格图层",
     u"栅格波段", u"栅格目录", u"镶嵌图层", u"镶嵌数据集", u"工作空间",
     u"文件", u"文件夹", u"压缩文件", u"文本文件", u"las 数据集",
@@ -337,6 +348,8 @@ def validate_official_step(arcpy, step):
             continue
         targets = [to_text(raw) for raw in values(params[item["name"]]) if isinstance(raw, (bytes, type(u"")))]
         if item["direction"] == "Output":
+            if item.get("derived"):
+                continue
             outputs.extend(targets)
         elif item["direction"] == "Input":
             inputs.extend(targets)
@@ -428,6 +441,20 @@ def ensure_output_parents(outputs):
     for path in outputs:
         parent = os.path.dirname(path)
         if not parent or os.path.isdir(parent):
+            continue
+        # 输出落在既有 .gdb/.mdb/.sde 内部时绝不物理建目录：
+        # 要素数据集应由工具自身创建，makedirs 会在库内制造垃圾目录。
+        probe = parent
+        inside_workspace = False
+        while probe and os.path.exists(probe):
+            if probe.lower().endswith((".gdb", ".mdb", ".sde")):
+                inside_workspace = True
+                break
+            ancestor = os.path.dirname(probe)
+            if ancestor == probe:
+                break
+            probe = ancestor
+        if inside_workspace:
             continue
         lower = parent.lower()
         if lower.endswith((".gdb", ".mdb", ".sde")):

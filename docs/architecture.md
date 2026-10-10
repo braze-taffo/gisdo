@@ -48,7 +48,7 @@ Windows Credential Manager holds the LLM API key. SQLite stores only `llm-api-ke
 
 ## ArcGIS adaptation
 
-- 官方工具清单（`fixtures/arcgis_tool_inventory_510.json`）由 `scripts/export_tool_inventory.py` 从本机 ArcGIS 导出；datatype 随界面语言本地化，Rust 与 Worker 两端的分类规则均为中英文双语精确匹配（值表/Value Table 是值容器，不算数据集）。
+- 官方工具清单（`fixtures/arcgis_tool_inventory.json`）由 `scripts/export_tool_inventory.py` 从本机 ArcGIS 导出；datatype 随界面语言本地化，Rust 与 Worker 两端的分类规则均为中英文双语精确匹配（值表/Value Table 是值容器，不算数据集）。
 - 清单里的官方工具同时注册 Pro 与 ArcMap 运行时（Pairwise*/Export* 等 Pro 专属除外）；单 ArcMap 机器也能规划 management/analysis/conversion/cartography。
 - 运行时发现（`src-tauri/src/runtimes.rs`）：设置路径 → Windows 注册表（ArcGISPro、WOW6432Node 下的 Desktop10.*）→ 安装惯例扫描（`C:\Python27\ArcGIS*` 全系列、Pro/GeoScene 自带与克隆 conda env）。
 - 数据勘察记住上次成功的运行时；未配置的运行时静默跳过。

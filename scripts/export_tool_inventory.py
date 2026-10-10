@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""从本机 ArcGIS 导出官方工具清单，替换 fixtures/arcgis_tool_inventory_510.json。
+"""从本机 ArcGIS 导出官方工具清单，替换 fixtures/arcgis_tool_inventory.json。
 
 生成的清单是 GISdo 规划与门禁的数据源：LLM 只能看到清单里的工具与参数，
 Rust 端按清单推导读写属性。不同版本/语言的 ArcGIS 工具集不同，建议在
@@ -26,6 +26,18 @@ import sys
 DEFAULT_TOOLBOXES = ("management", "analysis", "conversion", "cartography")
 
 
+def to_display_name(value):
+    """Py2/3 通用地把 datatype 等属性转成显示名字符串，不丢失中文。"""
+    if value is None:
+        return ""
+    if isinstance(value, type(u"")):
+        return value
+    try:
+        return value.decode("utf-8", "replace") if isinstance(value, bytes) else type(u"")(value)
+    except Exception:
+        return str(value)
+
+
 def export_toolbox(arcpy, toolbox):
     tools = []
     tool_names = arcpy.ListTools("*_{0}".format(toolbox)) or []
@@ -39,17 +51,23 @@ def export_toolbox(arcpy, toolbox):
         short_name = tool_name.rsplit("_", 1)[0]
         params = []
         for parameter in parameters:
+            parameter_type = str(getattr(parameter, "parameterType", "") or "")
             datatype = getattr(parameter, "datatype", None)
             # Pro 的 datatype 可能是列表或 GPValue 对象；统一转成显示名。
+            # 注意 Py2 下 str(unicode) 会抛 UnicodeEncodeError（中文版 ArcGIS
+            # 恰是目标环境），非字符串一律经 unicode 中转。
             if isinstance(datatype, (list, tuple)):
-                datatype = [str(item) for item in datatype]
+                datatype = [to_display_name(item) for item in datatype]
             else:
-                datatype = str(datatype) if datatype is not None else ""
+                datatype = to_display_name(datatype)
             params.append({
-                "name": str(getattr(parameter, "name", "") or ""),
-                "direction": str(getattr(parameter, "direction", "") or ""),
-                "required": getattr(parameter, "parameterType", "") == "Required",
+                "name": to_display_name(getattr(parameter, "name", "") or ""),
+                "direction": to_display_name(getattr(parameter, "direction", "") or ""),
+                "required": parameter_type == "Required",
                 "datatype": datatype,
+                # 派生输出（图层/视图等内存对象）不是磁盘路径：
+                # 规划侧跳过路径校验，允许作为下游步骤的链式输入。
+                "derived": parameter_type == "Derived",
             })
         tools.append({"name": short_name, "params": params})
     return tools
@@ -100,7 +118,7 @@ def main():
         handle.write(text if isinstance(text, type(u"")) else text.decode("utf-8"))
     total = sum(len(tools) for tools in toolboxes.values())
     print("已导出 %d 个工具（%s）" % (total, ", ".join(sorted(toolboxes))))
-    print("替换 fixtures/arcgis_tool_inventory_510.json 并重新打包后生效。")
+    print("替换 fixtures/arcgis_tool_inventory.json 并重新打包后生效。")
     return 0
 
 

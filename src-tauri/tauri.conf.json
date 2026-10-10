@@ -40,7 +40,7 @@
       "../workers/legacy/legacy_runner.py": "workers/legacy/legacy_runner.py",
       "../workers/pro/worker_server.py": "workers/pro/worker_server.py",
       "../skills/": "skills/",
-      "../fixtures/arcgis_tool_inventory_510.json": "fixtures/arcgis_tool_inventory_510.json"
+      "../fixtures/arcgis_tool_inventory.json": "fixtures/arcgis_tool_inventory.json"
     },
     "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.ico"],
     "windows": {

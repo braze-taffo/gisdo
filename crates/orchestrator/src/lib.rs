@@ -262,7 +262,8 @@ impl<P: Planner + 'static, B: ExecutionBackend + 'static, R: Reporter + 'static>
         registry: Arc<ToolRegistry>,
         autonomy: AutonomyMode,
     ) -> Arc<Self> {
-        let (events, _) = broadcast::channel(512);
+        // 汇报流逐 token 发事件，512 在长汇报 + 慢消费下会 Lagged 丢终态事件。
+        let (events, _) = broadcast::channel(4096);
         Arc::new(Self {
             planner,
             backend: backend.clone(),
@@ -761,7 +762,7 @@ impl<P: Planner + 'static, B: ExecutionBackend + 'static, R: Reporter + 'static>
 /// replan 反馈：失败原因 + 已成功步骤清单（提示不要重做、不要复用其输出路径）
 /// + 新的版本化输出后缀（避免再次生成与已存在产物冲突的路径）。
 async fn inject_replan_feedback(
-    task_id: Uuid,
+    _task_id: Uuid,
     context: &mut Value,
     failure: String,
     completed_steps: &Arc<Mutex<Vec<StepResult>>>,

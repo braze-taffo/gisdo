@@ -58,6 +58,10 @@ pub struct ToolSpec {
     pub input_params: Vec<String>,
     #[serde(default)]
     pub output_params: Vec<String>,
+    /// 派生输出参数名（parameterType=Derived）：图层/视图等内存对象，
+    /// 不是磁盘路径。不做存在性校验，但其值可作为下游步骤的链式输入。
+    #[serde(default)]
+    pub derived_outputs: Vec<String>,
     #[serde(default)]
     pub write: bool,
     /// 破坏性工具标记（Delete 族/TruncateTable）。不阻止规划，
@@ -71,14 +75,82 @@ pub struct ToolSpec {
 /// 仅存在于 ArcGIS Pro、10.x ArcMap 没有的常用工具；
 /// 注册 ArcMap 别名时排除。名单之外的老版本差异由 Worker 执行期
 /// 活元数据校验兜底（工具不存在会报 ProtocolError 并触发重规划）。
+/// 逐工具对照 ArcMap 10.8.1 文档核实的 Pro 专属名单（2026-10 审查）。
+/// 名单之外的老版本差异仍由 Worker 执行期活元数据校验兜底。
 const PRO_ONLY_TOOLS: &[&str] = &[
     "PairwiseBuffer",
     "PairwiseClip",
     "PairwiseDissolve",
+    "PairwiseErase",
     "PairwiseIntegrate",
     "PairwiseIntersect",
     "ExportFeatures",
     "ExportTable",
+    "CalculateGeometryAttributes",
+    "CalculateFields",
+    "XYTableToPoint",
+    "SubsetFeatures",
+    "EncodeField",
+    "StandardizeField",
+    "TransformField",
+    "CountOverlappingFeatures",
+    "CreateMobileMapPackage",
+    "ApportionPolygon",
+    "RemoveOverlapMultiple",
+    "GenerateOriginDestinationLinks",
+    "AssignWeightsByPairwiseComparison",
+    "SubdividePolygon",
+    "GenerateRectanglesAlongLines",
+    "GenerateTransectsAlongLines",
+    "DeleteMultiple",
+    "SetFeatureClassSplitModel",
+    "EnableFeatureBinning",
+    "DisableFeatureBinning",
+    "ManageFeatureBinCache",
+    "MigrateObjectIDTo64Bit",
+    "MigrateDateFieldToHighPrecision",
+    "AddGPSMetadataFields",
+    "AddAttributeRule",
+    "AlterAttributeRule",
+    "DeleteAttributeRule",
+    "EnableAttributeRules",
+    "DisableAttributeRules",
+    "EvaluateRules",
+    "AddDatabaseSequence",
+    "DeleteDatabaseSequence",
+    "CreateCatalogDataset",
+    "AddItemsToCatalogDataset",
+    "AddPortalItemsToCatalogDataset",
+    "ClearPixelCache",
+    "ComputeDepthMap",
+    "RemoveDepthMap",
+    "CreateMobileScenePackage",
+    "CreateVoxelSceneLayerContent",
+    "UpgradeSceneLayer",
+    "ValidateSceneLayerPackage",
+    "CreateTrajectoryDataset",
+    "AddDataToTrajectoryDataset",
+    "RepairTrajectoryDatasetPaths",
+    "CreateDataLoadingWorkspace",
+    "UpdateDataLoadingWorkspace",
+    "LoadDataToPreview",
+    "LoadDataUsingWorkspace",
+    "CreateAIServiceConnectionFile",
+    "BIMFileToGeodatabase",
+    "ExtractBIMFileFloorplan",
+    "MeshToLAS",
+    "PointCloudToRaster",
+    "ExtractLocationsDocument",
+    "ExtractLocationsText",
+    "FeatureClassToWKT",
+    "FeaturesToGPX",
+    "TableToSAS",
+    "SASToTable",
+    "FeaturesToGraphics",
+    "ExportAttachments",
+    "ExportReportToExcel",
+    "ExportReportToPDF",
+    "AnalyzeToolboxForVersion",
 ];
 
 #[derive(Debug, Clone, Default)]
@@ -154,15 +226,6 @@ impl ToolRegistry {
                 ValidationPolicy::Dataset,
             ),
             (
-                "render_classified",
-                &[Native][..],
-                vec!["input", "output"],
-                vec!["input"],
-                vec!["output"],
-                true,
-                ValidationPolicy::Png,
-            ),
-            (
                 "verify_png",
                 &[Native][..],
                 vec!["input"],
@@ -180,6 +243,7 @@ impl ToolRegistry {
                 required_params: required.into_iter().map(str::to_owned).collect(),
                 input_params: inputs.into_iter().map(str::to_owned).collect(),
                 output_params: outputs.into_iter().map(str::to_owned).collect(),
+                derived_outputs: Vec::new(),
                 write,
                 destructive: false,
                 default_validation: validation,
@@ -213,6 +277,7 @@ impl ToolRegistry {
                 let mut required = Vec::new();
                 let mut inputs = Vec::new();
                 let mut outputs = Vec::new();
+                let mut derived = Vec::new();
                 for param in params {
                     let Some(param_name) = param.get("name").and_then(Value::as_str) else {
                         continue;
@@ -231,7 +296,15 @@ impl ToolRegistry {
                             }
                         }
                         Some("Output") => {
-                            outputs.push(param_name.to_owned());
+                            if param
+                                .get("derived")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false)
+                            {
+                                derived.push(param_name.to_owned());
+                            } else {
+                                outputs.push(param_name.to_owned());
+                            }
                             if param
                                 .get("required")
                                 .and_then(Value::as_bool)
@@ -265,6 +338,7 @@ impl ToolRegistry {
                         required_params: required,
                         input_params: inputs,
                         output_params: outputs,
+                        derived_outputs: derived,
                         write,
                         destructive,
                         default_validation,
@@ -353,6 +427,23 @@ impl ToolRegistry {
         Ok(outputs.into_iter().collect())
     }
 
+    /// 计划中所有派生输出参数的取值（图层名/视图名等内存对象引用）。
+    pub fn derived_output_values(&self, plan: &TaskPlan) -> Result<Vec<String>, SafetyError> {
+        let mut values = BTreeSet::new();
+        for step in &plan.steps {
+            let Some(spec) = self.get(&step.tool) else {
+                return Err(SafetyError::UnknownTool(step.tool.clone()));
+            };
+            let params = step.params.as_object();
+            for key in &spec.derived_outputs {
+                if let Some(value) = params.and_then(|p| p.get(key)).and_then(Value::as_str) {
+                    values.insert(value.to_owned());
+                }
+            }
+        }
+        Ok(values.into_iter().collect())
+    }
+
     pub fn inferred_inputs(&self, plan: &TaskPlan) -> Result<Vec<PathBuf>, SafetyError> {
         let mut inputs = BTreeSet::new();
         for step in &plan.steps {
@@ -394,10 +485,21 @@ const PATH_LIKE_DATATYPES: &[&str] = &[
     "Compressed File",
     "Data Element",
     "Dataset",
+    "3D Object Feature Layer",
+    "Annotation Layer",
+    "BIM File Workspace",
+    "Dimension Layer",
     "Feature Class",
     "Feature Dataset",
     "Feature Layer",
     "File",
+    "Geographic Dataset",
+    "KML Layer",
+    "Layer File",
+    "Parcel Layer",
+    "Report",
+    "Trace Network",
+    "Trace Network Layer",
     "Folder",
     "GeoData Server",
     "Geometric Network",
@@ -442,6 +544,21 @@ const PATH_LIKE_DATATYPES: &[&str] = &[
     "GPRasterLayer",
     "GPTableView",
     // —— 中文（中文版 ArcGIS / GeoScene Pro 显示名）——
+    "3D 对象要素图层",
+    "BIM 文件工作空间",
+    "CAD 工程图数据集",
+    "KML 图层",
+    "报表",
+    "编组图层",
+    "地理数据集",
+    "图层文件",
+    "地形图层",
+    "注记图层",
+    "尺寸注记图层",
+    "宗地图层",
+    "适用于 ArcMap 的宗地结构图层",
+    "追踪网络",
+    "追踪网络图层",
     "要素图层",
     "要素类",
     "表视图",
@@ -488,6 +605,85 @@ const PATH_LIKE_DATATYPES: &[&str] = &[
     "要素数据集",
     "体素图层",
     "CAD 绘图数据集",
+];
+
+/// 值类 datatype 白名单：确定不是文件系统位置的类型（组件精确匹配）。
+/// 新 fixture 组件若两类都不命中，`fixture_datatypes_are_fully_classified`
+/// 会失败——那时应判断它属于哪一类再补表，而不是静默按值处理。
+const VALUE_LIKE_DATATYPES: &[&str] = &[
+    // 中文（来自实际导出的清单）
+    "字符串",
+    "布尔型",
+    "双精度型",
+    "字段",
+    "长整型",
+    "值表",
+    "SQL 表达式",
+    "线性单位",
+    "范围",
+    "空间参考",
+    "坐标系",
+    "点",
+    "日期",
+    "加密字符串",
+    "面积单位",
+    "影像服务",
+    "字段映射",
+    "地图服务器",
+    "包络矩形",
+    "分析像元大小",
+    "WMS 地图",
+    "隐藏字符串",
+    "计算器表达式",
+    "WCS 覆盖",
+    "Internet 切片图层",
+    "地图服务器图层",
+    "像元大小 XY",
+    "图形图层",
+    "栅格类型",
+    "WMTS 图层",
+    "变量",
+    "记录集",
+    "字段信息",
+    "成对权重表",
+    "插值",
+    "ServerConnection",
+    "金字塔",
+    "分块大小",
+    "压缩",
+    "图表",
+    "时间单位",
+    "3D 切片图层",
+    "图层组",
+    // 英文常见对照
+    "String",
+    "Boolean",
+    "Double",
+    "Long",
+    "Field",
+    "Value Table",
+    "SQL Expression",
+    "Linear Unit",
+    "Extent",
+    "Spatial Reference",
+    "Coordinate System",
+    "Point",
+    "Date",
+    "Encrypted String",
+    "Hidden String",
+    "Area Unit",
+    "Time Unit",
+    "Image Service",
+    "Field Map",
+    "Map Server",
+    "Envelope",
+    "Analysis Cell Size",
+    "Calculator Expression",
+    "Cell Size XY",
+    "Raster Type",
+    "Record Set",
+    "Field Info",
+    "Weighted Pair Table",
 ];
 
 /// 判断参数 datatype 是否指向文件系统位置。字符串可含 `|` 分隔多类型，
@@ -610,8 +806,12 @@ pub fn validate_plan(
         for output in &inferred {
             validate_new_output(output)?;
         }
+        // 图层链：引用本计划派生输出（内存图层/视图）的输入不存在于磁盘是正常的。
+        let derived_values = registry.derived_output_values(plan)?;
         for input in registry.inferred_inputs(plan)? {
-            if !input.exists() && !inferred.contains(&input) {
+            let as_string = input.to_string_lossy().into_owned();
+            if !input.exists() && !inferred.contains(&input) && !derived_values.contains(&as_string)
+            {
                 return Err(SafetyError::MissingInput(input));
             }
         }
@@ -720,6 +920,7 @@ mod tests {
                 required_params: vec!["input".into(), "output".into()],
                 input_params: vec!["input".into()],
                 output_params: vec!["output".into()],
+                derived_outputs: Vec::new(),
                 write: true,
                 destructive: false,
                 default_validation: ValidationPolicy::None,
@@ -756,7 +957,7 @@ mod tests {
         assert!(validate_plan(&task, &registry, true).is_ok());
     }
 
-    const INVENTORY_JSON: &str = include_str!("../../../fixtures/arcgis_tool_inventory_510.json");
+    const INVENTORY_JSON: &str = include_str!("../../../fixtures/arcgis_tool_inventory.json");
 
     fn inventory_registry() -> ToolRegistry {
         ToolRegistry::builtin()
@@ -884,6 +1085,103 @@ mod tests {
         assert!(!is_path_like_datatype(Some(&json!("Linear unit"))));
         assert!(!is_path_like_datatype(Some(&json!("Coordinate System"))));
         assert!(!is_path_like_datatype(Some(&json!("Field"))));
+    }
+
+    #[test]
+    fn fixture_datatypes_are_fully_classified() {
+        // 清单里实际出现的每个 datatype 组件必须落在 路径类 ∪ 值类 两个
+        // 精确集合里。新组件进来时此测试失败，提醒显式归类而不是静默按值处理。
+        let root: Value =
+            serde_json::from_str(include_str!("../../../fixtures/arcgis_tool_inventory.json"))
+                .unwrap();
+        let mut unclassified: Vec<String> = Vec::new();
+        for tools in root["toolboxes"].as_object().unwrap().values() {
+            for tool in tools.as_array().unwrap() {
+                for param in tool["params"].as_array().unwrap() {
+                    let datatype = param.get("datatype");
+                    let components = match datatype {
+                        Some(Value::String(text)) => vec![text.clone()],
+                        Some(Value::Array(items)) => items
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_owned)
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    for component in components {
+                        let component = component.trim();
+                        if component.is_empty() {
+                            continue;
+                        }
+                        let path_like = is_path_like_datatype(Some(&json!(component)));
+                        let value_like = VALUE_LIKE_DATATYPES.contains(&component)
+                            || VALUE_LIKE_DATATYPES.contains(&component.to_lowercase().as_str());
+                        if !path_like && !value_like {
+                            unclassified.push(component.to_owned());
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            unclassified.is_empty(),
+            "清单存在未归类 datatype（应补 PATH_LIKE 或 VALUE_LIKE）：{unclassified:?}"
+        );
+    }
+
+    #[test]
+    fn python_worker_datatype_set_covers_rust_set() {
+        // 双语集合两处维护（Rust 精确枚举 / Python 前缀+集合），漂移在此暴露。
+        let python = include_str!("../../../workers/common/worker_core.py");
+        let start = python
+            .find("PATH_LIKE_DATATYPES = frozenset([")
+            .expect("python set");
+        let end = python[start..].find("])").expect("python set end") + start;
+        let block = &python[start..end];
+        let python_entries: Vec<String> = block
+            .lines()
+            .flat_map(|line| {
+                let line = line.split('#').next().unwrap_or("");
+                line.matches('"').map(|_| ()).count();
+                // 提取 "..." / u"..." 字面量
+                let mut found = Vec::new();
+                let mut rest = line;
+                while let Some(pos) = rest.find('"') {
+                    let tail = &rest[pos + 1..];
+                    if let Some(close) = tail.find('"') {
+                        found.push(tail[..close].to_owned());
+                        rest = &tail[close + 1..];
+                    } else {
+                        break;
+                    }
+                }
+                found
+            })
+            .map(|entry| entry.to_lowercase())
+            .collect();
+        let python_set: std::collections::BTreeSet<_> = python_entries.into_iter().collect();
+        let prefixes = [
+            "defile",
+            "defolder",
+            "deworkspace",
+            "defeature",
+            "deraster",
+            "detable",
+            "gplayer",
+            "gpfeature",
+            "gpraster",
+            "gptable",
+        ];
+        let mut missing = Vec::new();
+        for entry in PATH_LIKE_DATATYPES {
+            let lowered = entry.to_lowercase();
+            let covered = python_set.contains(&lowered)
+                || prefixes.iter().any(|prefix| lowered.starts_with(prefix));
+            if !covered {
+                missing.push(entry.to_string());
+            }
+        }
+        assert!(missing.is_empty(), "Python PATH_LIKE 缺少: {missing:?}");
     }
 
     #[test]

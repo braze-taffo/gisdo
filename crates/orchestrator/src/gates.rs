@@ -81,6 +81,15 @@ pub fn contains_explicit_linear_distance(text: &str) -> bool {
     ];
     for unit in units {
         for (index, _) in compact.match_indices(unit) {
+            // “30m 分辨率 / 像元 / 精度”类限定词紧跟单位时，这个数字描述的
+            // 不是缓冲距离，不能用它满足门禁。
+            let suffix: String = compact[index + unit.len()..].chars().take(12).collect();
+            let resolution_qualified = ["分辨率", "像元", "精度", "resolution", "pixel", "grid"]
+                .iter()
+                .any(|qualifier| suffix.starts_with(qualifier) || suffix.contains(qualifier));
+            if resolution_qualified {
+                continue;
+            }
             let prefix = &compact[..index];
             let token: String = prefix
                 .chars()
@@ -155,6 +164,18 @@ mod tests {
 
         let documented = json!({"goal":"按照项目任务书给道路建立缓冲区"});
         assert!(required_user_input(&documented).is_none());
+    }
+
+    #[test]
+    fn resolution_qualifiers_do_not_satisfy_buffer_gate() {
+        // 审查 M5："30m 分辨率 DEM 建缓冲区"里的 30m 不是缓冲距离。
+        let context = json!({"goal":"用 30m 分辨率 DEM 给河流建缓冲区"});
+        assert!(required_user_input(&context).is_some());
+        let english = json!({"goal":"buffer the roads using 30m resolution DEM"});
+        assert!(required_user_input(&english).is_some());
+        // 正常带距离的目标不受影响。
+        let normal = json!({"goal":"给道路建立 500 米缓冲区"});
+        assert!(required_user_input(&normal).is_none());
     }
 
     #[test]

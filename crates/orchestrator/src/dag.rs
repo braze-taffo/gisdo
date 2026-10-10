@@ -293,6 +293,7 @@ mod tests {
             required_params: vec!["in_data".into()],
             input_params: vec!["in_data".into()],
             output_params: vec![],
+            derived_outputs: Vec::new(),
             write: false,
             destructive: true,
             default_validation: ValidationPolicy::None,

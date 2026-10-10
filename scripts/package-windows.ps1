@@ -62,7 +62,7 @@ $requiredFiles = @(
     (Join-Path $repoRoot 'workers\common\worker_core.py'),
     (Join-Path $repoRoot 'workers\legacy\legacy_runner.py'),
     (Join-Path $repoRoot 'workers\pro\worker_server.py'),
-    (Join-Path $repoRoot 'fixtures\arcgis_tool_inventory_510.json'),
+    (Join-Path $repoRoot 'fixtures\arcgis_tool_inventory.json'),
     (Join-Path $repoRoot 'packaging\windows\README.txt'),
     (Join-Path $repoRoot 'LICENSE')
 )
@@ -94,7 +94,7 @@ $resourceFiles = @(
     'workers\common\worker_core.py',
     'workers\legacy\legacy_runner.py',
     'workers\pro\worker_server.py',
-    'fixtures\arcgis_tool_inventory_510.json',
+    'fixtures\arcgis_tool_inventory.json',
     'skills\document-intake\SKILL.md',
     'skills\document-intake\agents\openai.yaml',
     'skills\document-intake\references\planning-contract.md'

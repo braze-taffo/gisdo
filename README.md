@@ -42,7 +42,7 @@ python -m pytest -q tests\test_worker_protocol.py
 ## 架构原则
 
 - 一次规划、批量执行、一次汇报；正常任务最多两次模型调用。
-- 510 项官方工具清单保持固定顺序，作为稳定缓存前缀；模型仍能看到工具和官方必填参数。
+- 官方工具清单（数百项，含派生输出标记）保持固定顺序，作为稳定缓存前缀；模型仍能看到工具和官方必填参数。
 - Rust 根据工具注册表推导读写属性，不信任模型声明。
 - 输出必须是绝对且不存在的版本化路径；绝不覆盖已有数据。删除/重命名/移动是提示词软约束：只允许作用于用户明确指名的数据，含删除步骤的计划在确认模式下必须二次确认，确认卡上删除步骤有醒目标识，执行中的取消/失败按"结果不确定"处理。
 - 执行器随地理处理步骤自动校验 CRS、count、extent；拒绝单独规划 `GetCount`。
@@ -57,10 +57,10 @@ python -m pytest -q tests\test_worker_protocol.py
 ## ArcGIS 适配
 
 - 支持 ArcGIS Pro / GeoScene Pro（Python 3 + ArcPy）与 ArcMap Desktop 10.x（Python 2.7 + ArcPy）。运行时路径可在设置中手填，也可自动发现：注册表（`ESRI\ArcGISPro`、WOW6432Node 下的 `Desktop10.*`）加安装惯例扫描（`C:\Python27\ArcGIS*` 全系列、Pro/GeoScene 自带与克隆的 conda env）。
-- 内置 510 项官方工具清单来自中文版 ArcGIS Pro；英文版安装请在目标机器重新导出后重新打包：
+- 内置官方工具清单由本机 ArcGIS 导出；其它版本/语言安装请在目标机器重新导出后重新打包：
 
 ```powershell
-& "C:\Program Files\ArcGIS\Pro\bin\Python\envs\arcgispro-py3\python.exe" scripts\export_tool_inventory.py --output fixtures\arcgis_tool_inventory_510.json
+& "C:\Program Files\ArcGIS\Pro\bin\Python\envs\arcgispro-py3\python.exe" scripts\export_tool_inventory.py --output fixtures\arcgis_tool_inventory.json
 ```
 
 - 工具读写分类与输入存在性校验的 datatype 规则在 Rust 与 Worker 两端保持中英双语一致；值表（Value Table）等值容器不会被误判为数据集。
