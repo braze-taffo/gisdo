@@ -16,6 +16,11 @@ use crate::state::{AppState, LiveOrchestrator, prune_retired};
 
 pub fn bridge_orchestrator_events(app: AppHandle, orchestrator: Arc<LiveOrchestrator>) {
     let mut events = orchestrator.subscribe();
+    // 任务行落库去抖：同一任务同一状态（+计划哈希）只写一次，
+    // 事件风暴下不再每事件整行重写 plan_json。
+    let saved_markers: Arc<
+        tokio::sync::Mutex<std::collections::HashMap<uuid::Uuid, (String, Option<String>)>>,
+    > = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
     tauri::async_runtime::spawn(async move {
         loop {
             let event = match events.recv().await {
@@ -36,13 +41,18 @@ pub fn bridge_orchestrator_events(app: AppHandle, orchestrator: Arc<LiveOrchestr
                     }
                 }
                 OrchestratorEvent::TaskCompleted {
-                    task_id, report, ..
+                    task_id, report, results,
                 } => {
                     if let Some(task) = orchestrator.get_task(*task_id).await {
                         let state = app.state::<AppState>();
                         let database = state.database.lock().await;
                         if let Err(error) = database.save_task(&task) {
                             tracing::warn!(%error, "task persistence failed");
+                        }
+                        // 批量补写步骤结果：Lagged 丢掉的 StepCompleted 在终态补齐，
+                        // steps 表不会永久缺行（审查 H4/M7）。
+                        if let Err(error) = database.save_step_results(*task_id, results) {
+                            tracing::warn!(%error, "step results persistence failed");
                         }
                         if let Some(conversation_id) = task.conversation_id {
                             let message = Message {
@@ -62,11 +72,23 @@ pub fn bridge_orchestrator_events(app: AppHandle, orchestrator: Arc<LiveOrchestr
                 | OrchestratorEvent::PlanReady { task_id, .. }
                 | OrchestratorEvent::TaskFailed { task_id, .. } => {
                     if let Some(task) = orchestrator.get_task(*task_id).await {
-                        let state = app.state::<AppState>();
-                        if let Err(error) = state.database.lock().await.save_task(&task) {
-                            tracing::warn!(%error, "task persistence failed");
+                        let marker = (
+                            format!("{:?}", task.status),
+                            task.plan_hash.clone(),
+                        );
+                        let skip = {
+                            let mut saved = saved_markers.lock().await;
+                            let unchanged = saved.get(task_id) == Some(&marker);
+                            saved.insert(*task_id, marker);
+                            unchanged
+                        };
+                        if !skip {
+                            let state = app.state::<AppState>();
+                            if let Err(error) = state.database.lock().await.save_task(&task) {
+                                tracing::warn!(%error, "task persistence failed");
+                            }
+                            prune_retired(&state).await;
                         }
-                        prune_retired(&state).await;
                     }
                 }
                 OrchestratorEvent::LlmMetric {

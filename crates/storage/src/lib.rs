@@ -331,27 +331,55 @@ impl Database {
         task_id: Uuid,
         result: &gisdo_domain::StepResult,
     ) -> Result<(), StorageError> {
+        self.save_step_results(task_id, std::slice::from_ref(result))
+    }
+
+    /// 事务化批量落步骤结果：steps 行 + 每步指标 + 产物，一次提交。
+    /// 单步三写各自 autocommit 会在事件风暴下放大 IO 且留下半写状态。
+    pub fn save_step_results(
+        &self,
+        task_id: Uuid,
+        results: &[gisdo_domain::StepResult],
+    ) -> Result<(), StorageError> {
         let now = Utc::now().to_rfc3339();
-        self.connection.execute(
-            "INSERT INTO steps(task_id,step_id,status,result_json,started_at,completed_at) VALUES(?1,?2,'completed',?3,NULL,?4)
-             ON CONFLICT(task_id,step_id) DO UPDATE SET status='completed', result_json=excluded.result_json, completed_at=excluded.completed_at",
-            params![task_id.to_string(), result.step_id, serde_json::to_string(result)?, now],
-        )?;
-        self.record_metric(&PerformanceMetric {
-            task_id: Some(task_id),
-            phase: "worker_step".into(),
-            duration_ms: result.duration_ms,
-            ..PerformanceMetric::default()
-        })?;
-        for artifact in &result.artifacts {
-            self.mark_artifact(
-                task_id,
-                Some(&result.step_id),
-                artifact,
-                ArtifactStatus::Verified,
-                Some(&result.summary),
+        let mut transaction = self.connection.unchecked_transaction()?;
+        for result in results {
+            transaction.execute(
+                "INSERT INTO steps(task_id,step_id,status,result_json,started_at,completed_at) VALUES(?1,?2,'completed',?3,NULL,?4)
+                 ON CONFLICT(task_id,step_id) DO UPDATE SET status='completed', result_json=excluded.result_json, completed_at=excluded.completed_at",
+                params![task_id.to_string(), result.step_id, serde_json::to_string(result)?, now],
             )?;
+            let ratio: Option<f64> = None;
+            transaction.execute(
+                "INSERT INTO performance_metrics(task_id,phase,duration_ms,first_token_ms,input_tokens,output_tokens,cached_tokens,cache_hit_ratio,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                params![
+                    Some(task_id.to_string()),
+                    "worker_step",
+                    result.duration_ms,
+                    Option::<i64>::None,
+                    Option::<i64>::None,
+                    Option::<i64>::None,
+                    Option::<i64>::None,
+                    ratio,
+                    now,
+                ],
+            )?;
+            for artifact in &result.artifacts {
+                transaction.execute(
+                    "INSERT INTO artifacts(id,task_id,step_id,path,status,validation_json,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                    params![
+                        Uuid::new_v4().to_string(),
+                        task_id.to_string(),
+                        result.step_id,
+                        artifact.to_string_lossy(),
+                        enum_json(&ArtifactStatus::Verified),
+                        Some(serde_json::to_string(&result.summary)?),
+                        now,
+                    ],
+                )?;
+            }
         }
+        transaction.commit()?;
         Ok(())
     }
 
