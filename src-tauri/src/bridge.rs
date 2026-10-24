@@ -41,7 +41,9 @@ pub fn bridge_orchestrator_events(app: AppHandle, orchestrator: Arc<LiveOrchestr
                     }
                 }
                 OrchestratorEvent::TaskCompleted {
-                    task_id, report, results,
+                    task_id,
+                    report,
+                    results,
                 } => {
                     if let Some(task) = orchestrator.get_task(*task_id).await {
                         let state = app.state::<AppState>();
@@ -72,10 +74,7 @@ pub fn bridge_orchestrator_events(app: AppHandle, orchestrator: Arc<LiveOrchestr
                 | OrchestratorEvent::PlanReady { task_id, .. }
                 | OrchestratorEvent::TaskFailed { task_id, .. } => {
                     if let Some(task) = orchestrator.get_task(*task_id).await {
-                        let marker = (
-                            format!("{:?}", task.status),
-                            task.plan_hash.clone(),
-                        );
+                        let marker = (format!("{:?}", task.status), task.plan_hash.clone());
                         let skip = {
                             let mut saved = saved_markers.lock().await;
                             let unchanged = saved.get(task_id) == Some(&marker);
