@@ -23,7 +23,7 @@
 
 | 维度 | 状态 |
 |---|---|
-| 后端 | 8 个 Rust crate + Tauri 壳，全部模块化（无 500 行以上混合职责文件） |
+| 后端 | 9 个 Rust crate（7 纯库 + service 共享后端）+ Tauri/无头双壳，全部模块化（无 500 行以上混合职责文件） |
 | 前端 | React 19 + Zustand + react-query + Radix/Tailwind，亮暗双主题 |
 | Worker | Python 2.7/3 双兼容单核，Pro 与 ArcMap 双入口 |
 | 数据 | SQLite（WAL）+ Windows 凭据管理器，兼容 0.1 JSON 与 Next 预览库导入 |
@@ -51,18 +51,23 @@
 │  App.tsx 四区工作台 · store(Zustand) · api(invoke封装)│
 │  hooks(Tauri事件→store) · theme(亮暗)                │
 └──────────────┬──────────────────────────────────────┘
-               │ Tauri Commands(19个) / Events(11种)
+               │ 命令(19个) / 事件(11种)，传输无关
 ┌──────────────▼──────────────────────────────────────┐
-│ 桌面层 src-tauri/src/                                │
-│  lib.rs 装配 · state.rs 编排器生命周期(retired路由)   │
-│  commands.rs 纯命令层 · bridge.rs 事件→前端+落库      │
-│  runtimes.rs ArcGIS 运行时发现                        │
+│ 共享后端 crates/service（gisdo-service）              │
+│  Backend：装配/编排器生命周期(retired路由)/命令层      │
+│  dispatch 按名路由 · bridge 事件→落库+广播通道         │
+│  http：/api/invoke RPC + /ws 事件流 + 静态托管        │
+│  runtimes ArcGIS 运行时发现                           │
+├──────────────────────────────────────────────────────┤
+│ 壳（二选一，薄）                                       │
+│  src-tauri：Tauri 命令包装 + emit 转发                │
+│  gisdo-service bin：axum HTTP/WS + dist-web 托管     │
 └──────┬───────────────┬───────────────┬──────────────┘
        │               │               │
 ┌──────▼─────┐  ┌──────▼──────┐  ┌─────▼──────────┐
 │ storage    │  │ orchestrator│  │ safety         │
 │ SQLite WAL │  │ 状态机+DAG   │  │ 工具注册表+门禁 │
-│ 凭据管理器  │  │ (6模块)     │  │ (510工具双语)   │
+│ 凭据管理器  │  │ (6模块)     │  │ (567工具双语)   │
 └────────────┘  └──┬───────┬──┘  └────────────────┘
                    │       │
             ┌──────▼─┐  ┌──▼────────────┐
@@ -79,16 +84,17 @@
             └─────────────────────────────┘
 ```
 
-**crate 依赖方向**（无环）：domain ← safety ← orchestrator ← desktop；
-worker-client ← orchestrator；llm ← orchestrator；storage ← desktop。
+**crate 依赖方向**（无环）：domain ← safety ← orchestrator ← service ← 桌面/无头壳；
+worker-client ← service；llm ← service；storage ← service。前端与壳之间经
+`src/transport.ts` 三态传输（Tauri IPC / HTTP+WS / 演示）连接。
 
 各层职责一句话：
 
 - **domain**：纯类型（PlanStep/TaskPlan/TaskStatus/Settings/Project…），零逻辑。
-- **safety**：工具注册表（内置 8 + 清单 510，每工具带 runtimes/write/destructive/
+- **safety**：工具注册表（内置 + 清单 567，每工具带 runtimes/write/destructive/
   参数分类）；计划校验（DAG 无环、未知工具、运行时匹配、必填参数、输入存在、
   输出不存在）；plan 哈希（规范化 JSON 的 SHA-256，审批防篡改）。
-- **llm**：OpenAI 兼容 SSE 流式客户端；系统前缀 = 17 条规则 + 510 工具清单
+- **llm**：OpenAI 兼容 SSE 流式客户端；系统前缀 = 17 条规则 + 567 工具清单
   （固定顺序，做供应商缓存前缀）；重试一次、网关兼容（非流式响应、thinking 参数
   分厂商适配）。
 - **orchestrator**：任务状态机与执行调度。`dag.rs` 波次推导与并行分组；
@@ -173,7 +179,7 @@ worker-client ← orchestrator；llm ← orchestrator；storage ← desktop。
 
 ## 四、已知短板（按影响排序）
 
-1. **工具清单是静态快照**：510 项烤在二进制里，来自某台中文版 Pro；
+1. **工具清单是静态快照**：567 项烤在二进制里，来自某台中文版 Pro；
    版本/语言漂移只能靠重新导出脚本 + 重打包。Spatial Analyst、3D Analyst 等
    需要许可的工具箱完全未开放。
 2. **规划器单次输出上限**：8192 max_tokens 对文档驱动的长程任务（几十步 DAG）

@@ -20,6 +20,22 @@ npm run dev
 
 浏览器开发模式会使用仓库内演示数据，不调用本机文件、SQLite、API Key 或 Worker。正式任务只能从 Tauri 桌面应用发起。
 
+## 无头服务 / 浏览器模式（gisdo-service）
+
+除桌面壳外，同一套后端可以无头服务运行：命令走 `POST /api/invoke`，事件走 `/ws` WebSocket，并可托管 Web 版前端，在普通浏览器里完成完整任务闭环。这是 Pro 侧边栏插件形态（[docs/pro-copilot-feasibility.md](docs/pro-copilot-feasibility.md)）的地基，也解锁未来远程部署的可能。
+
+```powershell
+cargo build -p gisdo-service
+npm run build:web          # 构建 Web 前端到 dist-web（VITE_GISDO_API=auto，同源连接）
+./target/debug/gisdo-service.exe --port 8687 --static dist-web
+# 浏览器打开 http://127.0.0.1:8687
+```
+
+- 数据库默认与桌面版同一份（`%LOCALAPPDATA%\GISdo\gisdo.db`），`--db` 可指定独立库；`--app-root` 覆盖 workers/ 脚本定位（默认调试构建取仓库根）。
+- 前端开发（热更新）：`npm run dev:web`（1421 端口，`/api`、`/ws` 代理到 8687）。
+- 传输选择：Tauri 环境自动走 IPC；`VITE_GISDO_API` 指定服务地址（`auto`=同源）；两者皆无则回落演示模式。断线重连后自动全量刷新查询。
+- 监听 127.0.0.1，未内置鉴权（本机 spike 形态）；对外暴露前需加 token。
+
 面向普通 Windows 用户生成安装版、中文 MSI 和可解压目录版：
 
 ```powershell

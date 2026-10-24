@@ -1,5 +1,5 @@
-import { invoke } from "@tauri-apps/api/core";
 import type { BootstrapPayload, Conversation, Project, RuntimeConfig, RuntimeKind, Settings, TaskRecord, UiMessage } from "./types";
+import { getTransport } from "./transport";
 
 const demoSettings: Settings = {
   modern_python: "C:\\Program Files\\GeoScene\\Pro\\bin\\Python\\envs\\arcgispro-py3\\python.exe",
@@ -26,13 +26,10 @@ const demoConversations: Conversation[] = [
   { id: "demo-conversation", project_id: "demo-guangzhou", title: "从化区建筑裁剪与校验", created_at: new Date().toISOString(), updated_at: new Date().toISOString() },
 ];
 
-function isTauri() {
-  return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-}
-
 async function call<T>(command: string, args?: Record<string, unknown>): Promise<T> {
-  if (isTauri()) return invoke<T>(command, args);
-  return demoCall(command, args) as Promise<T>;
+  const transport = getTransport();
+  if (transport.kind === "demo") return demoCall(command, args) as Promise<T>;
+  return transport.invoke<T>(command, args);
 }
 
 async function demoCall(command: string, args?: Record<string, unknown>): Promise<unknown> {

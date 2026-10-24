@@ -1,22 +1,19 @@
-//! 桌面应用入口：装配数据库、工具注册表、Worker 监督器与编排器，
-//! 再把命令与事件桥接到前端。业务实现分别在 state / commands / bridge / runtimes。
+//! 桌面应用入口（薄壳）：装配共享后端 Backend，注册命令，
+//! 把后端广播事件转发进 WebView。业务实现全部在 crates/service
+//! （gisdo-service），与本壳的 HTTP/WS 兄弟共用同一套命令与事件语义。
 
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use directories::UserDirs;
-use gisdo_safety::ToolRegistry;
+use gisdo_service::{Backend, worker_configs};
 use gisdo_storage::{Database, WindowsCredentialStore};
 use gisdo_worker_client::WorkerSupervisor;
 use tauri::Manager;
 
 mod bridge;
 mod commands;
-mod runtimes;
-mod state;
-
-use state::{AppState, rebuild_orchestrator, worker_configs};
 
 pub fn run() {
     tracing_subscriber::fmt()
@@ -45,33 +42,24 @@ pub fn run() {
                 }
             }
             let settings = database.load_settings()?;
-            let inventory = include_str!("../../fixtures/arcgis_tool_inventory.json");
-            let registry = Arc::new(ToolRegistry::builtin().with_arcgis_inventory(inventory)?);
+            let registry = Arc::new(Backend::load_registry()?);
             let workers = Arc::new(WorkerSupervisor::new(worker_configs(&settings, &app_root)));
             workers.set_engine(settings.execution_engine);
-            let state = AppState {
-                database: tokio::sync::Mutex::new(database),
-                workers: workers.clone(),
-                orchestrator: tokio::sync::RwLock::new(None),
-                retired: tokio::sync::Mutex::new(Vec::new()),
-                registry,
-                app_root,
-            };
-            app.manage(state);
-            bridge::bridge_worker_events(app.handle().clone(), workers.clone());
-            let handle = app.handle().clone();
+            let backend = Backend::new(database, workers.clone(), registry, app_root);
+            app.manage(backend.clone());
+            bridge::forward_backend_events(app.handle().clone(), backend.clone());
             tauri::async_runtime::spawn(async move {
+                backend.start();
                 tokio::time::sleep(Duration::from_millis(200)).await;
                 workers.prewarm().await;
-                let state = handle.state::<AppState>();
-                let settings = match state.database.lock().await.load_settings() {
+                let settings = match backend.database.lock().await.load_settings() {
                     Ok(value) => value,
                     Err(error) => {
                         tracing::error!(%error);
                         return;
                     }
                 };
-                if let Err(error) = rebuild_orchestrator(&handle, &state, &settings).await {
+                if let Err(error) = Backend::rebuild_orchestrator(&backend, &settings).await {
                     tracing::warn!(%error, "LLM orchestrator unavailable");
                 }
             });

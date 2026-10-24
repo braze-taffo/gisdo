@@ -2,7 +2,17 @@
 
 > 2026-10-24。结论先行：**可行，且当前架构为此留好了接缝**；推荐
 > "C# 插件壳 + WebView 承载现有 React UI + Rust 无头服务 + 沿用 Python Worker"
-> 的组合，预计 2-3 周出可用版本。本文是评估，未动代码。
+> 的组合，预计 2-3 周出可用版本。
+>
+> **更新（同日）：阶段 0 已完成落地**——后端下沉为 `crates/service`
+> （`gisdo-service`，Tauri 零依赖），新增 `gisdo-service` 无头二进制
+> （`POST /api/invoke` RPC + `/ws` 事件流 + 静态托管），前端
+> `src/transport.ts` 三态传输（Tauri IPC / HTTP+WS / 演示）。桌面壳
+> src-tauri 缩为薄包装（命令/事件语义与桌面版逐字节一致，由共享
+> `Backend::dispatch` 与同一 broadcast 通道保证）。浏览器实测：真实
+> 数据加载、Worker 状态推送、任务提交与失败事件渲染全通；唯一未走通的
+> "成功规划→执行→汇报"腿被本机 LLM 订阅过期（火山方舟 InvalidSubscription）
+> 挡住，与传输层无关。用法见 README「无头服务 / 浏览器模式」。
 
 ---
 
@@ -71,8 +81,10 @@ Python Worker 原样复用（唯一变化：由插件环境用 Pro 自带解释�
 
 ## 五、分阶段落地计划
 
-- **阶段 0（传输解耦 spike，2-3 天）**：写 gisdo-service 薄壳 + api.ts/hooks.ts
-  换 HTTP/WS transport，在普通浏览器里跑通"规划→确认→执行→汇报"全流程。
+- **阶段 0（传输解耦 spike，2-3 天）✅ 已完成**：gisdo-service 薄壳
+  （`/api/invoke` 与桌面命令共用 `Backend::dispatch`；`/ws` 帧与桌面 emit
+  同名同构；可托管 dist-web）+ api.ts/hooks.ts 换 HTTP/WS transport，
+  已在普通浏览器验证数据/事件/任务提交闭环（成功规划腿待 LLM 订阅恢复后复验）。
   这一步独立有价值（也解锁未来 Web 部署/远程 Worker 的可能），且是插件的地基。
 - **阶段 1（插件壳，3-5 天）**：C# DockPane + WebViewBrowser 加载同一前端；
   最小上下文注入（当前图层数据源列表 → data_inventory）。
