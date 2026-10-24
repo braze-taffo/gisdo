@@ -7,7 +7,7 @@ import { api } from "./api";
 import { Alert, Button, Card, EmptyState, GhostButton, Hint, Kicker, MarkdownMessage, Skeleton, StatusIcon, StatusPill, Switch, WorkerChip } from "./components";
 import { useBackendEvents } from "./hooks";
 import { cn, shortPath } from "./lib";
-import { useAppStore } from "./store";
+import { selectActiveConversationPending, selectActiveConversationQuestion, selectConversationRunning, useAppStore } from "./store";
 import { useTheme } from "./theme";
 import type { ThemeMode } from "./theme";
 import type { Project, Settings, TaskPlan } from "./types";
@@ -73,8 +73,13 @@ function ProjectSidebar() {
   useEffect(() => {
     // 流式输出期间不用数据库快照覆盖本地消息：执行中只有用户消息落库，
     // 覆盖会把正在生成的气泡抹掉，后续 token 只能重建出最新一个。
-    if (messagesQuery.data && !streaming) setMessages(messagesQuery.data.map(({ id, role, content }) => ({ id, role, content })));
-  }, [messagesQuery.data, streaming, setMessages]);
+    if (!messagesQuery.data || streaming) return;
+    // 快照必须新于最后一次流式收尾：完成瞬间旧缓存还在途，应用它会把
+    // 刚完成的回复抹掉（审查 M14）。
+    const endedAt = useAppStore.getState().lastStreamEndedAt[activeConversationId ?? ""] ?? 0;
+    if ((messagesQuery.dataUpdatedAt ?? 0) < endedAt) return;
+    setMessages(messagesQuery.data.map(({ id, role, content }) => ({ id, role, content })));
+  }, [messagesQuery.data, messagesQuery.dataUpdatedAt, streaming, activeConversationId, setMessages]);
   const createConversation = useMutation({ mutationFn: () => api.createConversation(activeProjectId!), onSuccess: async (conversation) => {
     await queryClient.invalidateQueries({ queryKey: ["conversations", activeProjectId] });
     setActiveConversation(conversation.id);
@@ -109,15 +114,16 @@ function AgentChat() {
   const messages = useAppStore((s) => s.messages);
   const activeConversationId = useAppStore((s) => s.activeConversationId);
   const activeProjectId = useAppStore((s) => s.activeProjectId);
-  const pendingPlan = useAppStore((s) => s.pendingPlan);
-  const pendingQuestion = useAppStore((s) => s.pendingQuestion);
+  const pendingPlan = useAppStore(selectActiveConversationPending);
+  const pendingQuestion = useAppStore(selectActiveConversationQuestion);
   const bindTask = useAppStore((s) => s.bindTask);
   const addMessage = useAppStore((s) => s.addMessage);
-  const conversationRunning = useAppStore((s) => s.conversationRunning);
+  // 订阅布尔结果而非稳定函数引用：planning 期间输入框/停止按钮必须实时切换。
+
   const bottom = useRef<HTMLDivElement>(null);
   const scroller = useRef<HTMLDivElement>(null);
   const pinnedToBottom = useRef(true);
-  const running = conversationRunning();
+  const running = useAppStore(selectConversationRunning);
   useEffect(() => { if (pinnedToBottom.current) bottom.current?.scrollIntoView({ behavior: "smooth", block: "end" }); }, [messages]);
   async function submit() {
     const goal = input.trim(); if (!goal || running) return;
@@ -150,7 +156,7 @@ function AgentChat() {
       if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void submit(); }
     }} placeholder={activeProjectId ? "告诉我想完成什么，也可以直接粘贴文件或文件夹路径…" : "请先创建或选择项目…"} disabled={!activeProjectId || running} rows={2} className="max-h-40 min-h-[58px] w-full resize-none bg-transparent px-3 py-2 text-[15px] leading-6 text-fg outline-none placeholder:text-fg-3 disabled:opacity-50" /><div className="flex items-center justify-between px-2 pb-1"><div className="flex items-center gap-2 text-[11px] text-fg-3"><Sparkles className="h-3.5 w-3.5" />我会先查看数据，再决定处理方法</div>{running ? <GhostButton className="h-8 px-3 text-xs" onClick={() => {
       const state = useAppStore.getState();
-      const taskId = Object.entries(state.taskConversations).find(([id, conversationId]) => conversationId === state.activeConversationId && ["planning", "running", "awaiting_approval", "needs_input", "cancelling"].includes(state.tasks[id]?.status ?? ""))?.[0];
+      const taskId = Object.entries(state.taskConversations).find(([id, conversationId]) => conversationId === state.activeConversationId && ["planning", "running", "awaiting_approval", "needs_input"].includes(state.tasks[id]?.status ?? ""))?.[0];
       if (!taskId) return;
       api.cancelTask(taskId).catch((reason) => setError(String(reason)));
     }}><Square className="h-3.5 w-3.5 fill-current" />停止</GhostButton> : <Button size="icon" onClick={() => void submit()} disabled={!input.trim() || !activeProjectId} aria-label="发送"><Send className="h-4 w-4" /></Button>}</div></div></div></div>
@@ -165,10 +171,10 @@ function Welcome() {
 function TaskInspector() {
   const activeTaskId = useAppStore((s) => s.activeTaskId);
   const task = useAppStore((s) => activeTaskId ? s.tasks[activeTaskId] : undefined);
-  const pending = useAppStore((s) => s.pendingPlan);
+  const pending = useAppStore(selectActiveConversationPending);
   const currentPlan = useAppStore((s) => s.currentPlan);
-  const question = useAppStore((s) => s.pendingQuestion);
-  return <aside className="hidden w-[330px] shrink-0 border-l border-line/80 bg-surface-2 xl:flex xl:flex-col"><div className="border-b border-line/70 p-5"><Kicker>Task</Kicker><h2 className="text-sm font-semibold">任务进度</h2></div><div className="min-h-0 flex-1 overflow-auto p-5">{!task && !pending && !question ? <EmptyInspector /> : <>{task && <div className="mb-5 flex items-center gap-3 rounded-xl border border-line bg-surface p-3 shadow-sm"><StatusIcon status={task.status} /><div><div className="text-xs font-semibold">{statusLabel(task.status)}</div><div className="mt-1 font-mono text-[11px] text-fg-3">{task.id.slice(0, 8)}</div></div></div>}{question && <QuestionCard {...question} />}{pending ? <PlanCard plan={pending.plan} hash={pending.hash} taskId={pending.taskId} /> : currentPlan && <PlanTimeline plan={currentPlan} />}</>}</div><div className="border-t border-line/70 p-4 text-[11px] leading-5 text-fg-3"><div className="flex items-center gap-2"><Activity className="h-3.5 w-3.5 text-accent" />自动查看输入数据</div><div className="mt-1 flex items-center gap-2"><ShieldCheck className="h-3.5 w-3.5 text-accent" />完成后检查处理结果</div></div></aside>;
+  const question = useAppStore(selectActiveConversationQuestion);
+  return <aside className="hidden w-[330px] shrink-0 border-l border-line/80 bg-surface-2 xl:flex xl:flex-col"><div className="border-b border-line/70 p-5"><Kicker>Task</Kicker><h2 className="text-sm font-semibold">任务进度</h2></div><div className="min-h-0 flex-1 overflow-auto p-5">{!task && !pending && !question ? <EmptyInspector /> : <>{task && <div className="mb-5 flex items-center gap-3 rounded-xl border border-line bg-surface p-3 shadow-sm"><StatusIcon status={task.status} /><div><div className="text-xs font-semibold">{statusLabel(task.status)}</div><div className="mt-1 font-mono text-[11px] text-fg-3">{task.id.slice(0, 8)}</div></div></div>}{question && <QuestionCard {...question} />}{pending ? <PlanCard plan={pending.plan} hash={pending.hash} taskId={pending.taskId} /> : currentPlan && <PlanTimeline plan={currentPlan} taskId={activeTaskId} />}</>}</div><div className="border-t border-line/70 p-4 text-[11px] leading-5 text-fg-3"><div className="flex items-center gap-2"><Activity className="h-3.5 w-3.5 text-accent" />自动查看输入数据</div><div className="mt-1 flex items-center gap-2"><ShieldCheck className="h-3.5 w-3.5 text-accent" />完成后检查处理结果</div></div></aside>;
 }
 
 function EmptyInspector() { return <div className="grid h-full place-items-center text-center"><div><Activity className="mx-auto h-8 w-8 text-fg-3/50" /><p className="mt-4 text-xs leading-6 text-fg-3">任务开始后，这里会显示<br />计划、依赖和实时进度</p></div></div>; }
@@ -176,15 +182,16 @@ function EmptyInspector() { return <div className="grid h-full place-items-cente
 function PlanCard({ plan, hash, taskId }: { plan: TaskPlan; hash: string; taskId: string }) {
   const setPending = useAppStore((s) => s.setPendingPlan);
   const stepStates = useAppStore((s) => s.stepStates);
+  const stepKey = (stepId: string) => `${taskId}:${stepId}`;
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   async function approve() {
     setBusy(true); setError("");
-    try { await api.approvePlan(taskId, hash); setPending(undefined); }
+    try { await api.approvePlan(taskId, hash); setPending(taskId, undefined); }
     catch (reason) { setError(String(reason)); }
     finally { setBusy(false); }
   }
-  return <Card className="border-accent/25 bg-accent/[.04] p-4 shadow-none"><div className="flex items-start justify-between"><div><div className="text-xs font-semibold text-accent">请确认处理方案</div><div className="mt-1 text-[11px] text-fg-3">共 {plan.steps.length} 个处理步骤</div></div><ShieldCheck className="h-4 w-4 text-accent" /></div><div className="mt-4 space-y-2">{plan.steps.map((step, index) => <div key={step.id} className="flex gap-3 rounded-lg bg-fg/[.04] p-2.5"><span className={cn("grid h-5 w-5 shrink-0 place-items-center rounded-md bg-fg/[.07] text-[11px] font-medium text-fg-2", stepStates[step.id]?.status === "completed" && "bg-success-subtle text-success")}><span className="grid place-items-center">{stepStates[step.id]?.status === "completed" ? <Check className="h-3 w-3" /> : index + 1}</span></span><div className="min-w-0 flex-1"><div className="flex items-center gap-1.5"><span className={cn("truncate text-xs font-medium", isDestructiveTool(step.tool) ? "text-warning" : "text-fg")}>{toolLabel(step.tool)}</span>{isDestructiveTool(step.tool) && <span className="shrink-0 rounded bg-warning-subtle px-1.5 py-0.5 text-[10px] font-medium text-warning">删除</span>}</div><div className="mt-0.5 text-[11px] tracking-wide text-fg-3">{step.stage ? `${step.stage} · ` : ""}{stepStateLabel(stepStates[step.id]?.status ?? "pending")}</div>{stepParamPreview(step.params)}</div></div>)}</div>{plan.expected_outputs.length > 0 && <div className="mt-4 rounded-lg border border-line/70 bg-surface p-2.5 text-[11px] leading-5 text-fg-2">{plan.expected_outputs.map((path) => <div key={path} title={path}>{shortPath(path, 38)}</div>)}</div>}{error && <Alert tone="error" className="mt-3">{error}</Alert>}<Button className="mt-4 w-full" disabled={busy} onClick={() => void approve()}>{busy ? "正在确认…" : <><Check className="h-4 w-4" />确认并执行</>}</Button></Card>;
+  return <Card className="border-accent/25 bg-accent/[.04] p-4 shadow-none"><div className="flex items-start justify-between"><div><div className="text-xs font-semibold text-accent">请确认处理方案</div><div className="mt-1 text-[11px] text-fg-3">共 {plan.steps.length} 个处理步骤</div></div><ShieldCheck className="h-4 w-4 text-accent" /></div><div className="mt-4 space-y-2">{plan.steps.map((step, index) => <div key={step.id} className="flex gap-3 rounded-lg bg-fg/[.04] p-2.5"><span className={cn("grid h-5 w-5 shrink-0 place-items-center rounded-md bg-fg/[.07] text-[11px] font-medium text-fg-2", stepStates[stepKey(step.id)]?.status === "completed" && "bg-success-subtle text-success")}><span className="grid place-items-center">{stepStates[stepKey(step.id)]?.status === "completed" ? <Check className="h-3 w-3" /> : index + 1}</span></span><div className="min-w-0 flex-1"><div className="flex items-center gap-1.5"><span className={cn("truncate text-xs font-medium", isDestructiveTool(step.tool) ? "text-warning" : "text-fg")}>{toolLabel(step.tool)}</span>{isDestructiveTool(step.tool) && <span className="shrink-0 rounded bg-warning-subtle px-1.5 py-0.5 text-[10px] font-medium text-warning">删除</span>}</div><div className="mt-0.5 text-[11px] tracking-wide text-fg-3">{step.stage ? `${step.stage} · ` : ""}{stepStateLabel(stepStates[stepKey(step.id)]?.status ?? "pending")}</div>{stepParamPreview(step.params)}</div></div>)}</div>{plan.expected_outputs.length > 0 && <div className="mt-4 rounded-lg border border-line/70 bg-surface p-2.5 text-[11px] leading-5 text-fg-2">{plan.expected_outputs.map((path) => <div key={path} title={path}>{shortPath(path, 38)}</div>)}</div>}{error && <Alert tone="error" className="mt-3">{error}</Alert>}<Button className="mt-4 w-full" disabled={busy} onClick={() => void approve()}>{busy ? "正在确认…" : <><Check className="h-4 w-4" />确认并执行</>}</Button></Card>;
 }
 
 /** 展示每个步骤的输入/输出参数摘要：用户确认前必须能看到将要处理的具体数据。 */
@@ -202,16 +209,16 @@ function QuestionCard({ taskId, question, options }: { taskId: string; question:
   const setQuestion = useAppStore((s) => s.setPendingQuestion); const [busy, setBusy] = useState(false); const [custom, setCustom] = useState(""); const [error, setError] = useState("");
   async function answer(value: string) {
     setBusy(true); setError("");
-    try { await api.answerTaskQuestion(taskId, value); setQuestion(undefined); }
+    try { await api.answerTaskQuestion(taskId, value); setQuestion(taskId, undefined); }
     catch (reason) { setError(String(reason)); }
     finally { setBusy(false); }
   }
   return <Card className="mb-4 border-warning/30 bg-warning-subtle/60 p-4 shadow-none"><div className="text-xs font-semibold text-warning">需要你的选择</div><p className="mt-2 text-xs leading-6 text-fg">{question}</p><div className="mt-3 space-y-2">{options.map((option) => <GhostButton key={option} disabled={busy} className="h-auto w-full justify-start bg-surface py-2 text-left text-xs" onClick={() => void answer(option)}>{option}</GhostButton>)}</div><div className="mt-3 flex gap-2"><input className="field h-9 text-xs" value={custom} onChange={(event) => setCustom(event.target.value)} placeholder="或输入其他答案" /><Button size="sm" className="px-3" disabled={!custom.trim() || busy} onClick={() => void answer(custom)}><Send className="h-3.5 w-3.5" /></Button></div>{error && <Alert tone="error" className="mt-3">{error}</Alert>}</Card>;
 }
 
-function PlanTimeline({ plan }: { plan: TaskPlan }) {
+function PlanTimeline({ plan, taskId }: { plan: TaskPlan; taskId?: string }) {
   const stepStates = useAppStore((s) => s.stepStates);
-  return <div className="space-y-2">{plan.steps.map((step, index) => { const state = stepStates[step.id]?.status ?? "pending"; return <div key={step.id} className="flex gap-3 rounded-xl border border-line/70 bg-surface p-3"><span className={cn("mt-0.5 grid h-5 w-5 shrink-0 place-items-center rounded-full border border-line text-[11px] font-medium text-fg-2", state === "running" && "animate-pulse border-warning text-warning", state === "completed" && "border-success bg-success-subtle text-success")}><span className="grid place-items-center">{state === "completed" ? <Check className="h-3 w-3" /> : index + 1}</span></span><div className="min-w-0"><div className="truncate text-xs font-medium text-fg">{toolLabel(step.tool)}</div><div className="mt-1 text-[11px] tracking-wide text-fg-3">{step.stage ? `${step.stage} · ` : ""}{stepStateLabel(state)}</div></div></div>; })}</div>;
+  return <div className="space-y-2">{plan.steps.map((step, index) => { const state = (taskId ? stepStates[`${taskId}:${step.id}`] : undefined)?.status ?? "pending"; return <div key={step.id} className="flex gap-3 rounded-xl border border-line/70 bg-surface p-3"><span className={cn("mt-0.5 grid h-5 w-5 shrink-0 place-items-center rounded-full border border-line text-[11px] font-medium text-fg-2", state === "running" && "animate-pulse border-warning text-warning", state === "completed" && "border-success bg-success-subtle text-success")}><span className="grid place-items-center">{state === "completed" ? <Check className="h-3 w-3" /> : index + 1}</span></span><div className="min-w-0"><div className="truncate text-xs font-medium text-fg">{toolLabel(step.tool)}</div><div className="mt-1 text-[11px] tracking-wide text-fg-3">{step.stage ? `${step.stage} · ` : ""}{stepStateLabel(state)}</div></div></div>; })}</div>;
 }
 
 function toolLabel(tool: string) {
