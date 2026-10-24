@@ -1,0 +1,21 @@
+<UserControl x:Class="GisdoCopilot.CopilotDockPaneView"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:fw="clr-namespace:ArcGIS.Desktop.Framework.Controls;assembly=ArcGIS.Desktop.Framework">
+    <DockPanel>
+        <Border DockPanel.Dock="Top" BorderBrush="#DDD" BorderThickness="0,0,0,1" Padding="6,4">
+            <StackPanel Orientation="Horizontal">
+                <Button Content="同步图层" Click="OnSyncLayers" Padding="8,2" Margin="0,0,6,0" />
+                <Button Content="刷新" Click="OnReload" Padding="8,2" />
+                <TextBlock x:Name="StatusText" VerticalAlignment="Center" Margin="8,0,0,0"
+                           Foreground="#666" TextTrimming="CharacterEllipsis" />
+            </StackPanel>
+        </Border>
+        <Grid>
+            <fw:WebViewBrowser x:Name="Browser" />
+            <Border x:Name="ErrorPanel" Background="#FFF6F2" Visibility="Collapsed" Padding="16">
+                <TextBlock x:Name="ErrorText" TextWrapping="Wrap" Foreground="#8A4B08" />
+            </Border>
+        </Grid>
+    </DockPanel>
+</UserControl>

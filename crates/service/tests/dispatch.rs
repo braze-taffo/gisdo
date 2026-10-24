@@ -74,6 +74,35 @@ async fn dispatch_roundtrips_projects_conversations_and_tasks() {
     .unwrap();
     assert!(messages.as_array().unwrap().is_empty());
 
+    // Pro 插件现场注入：set 覆盖式存储，get 原样读回。
+    assert!(
+        Backend::dispatch(&backend, "get_pro_context", json!({}))
+            .await
+            .unwrap()
+            .is_null()
+    );
+    let inventory = json!({"map": "地图", "layers": [
+        {"name": "建筑", "uri": "C:/data/buildings.gdb/建筑", "selection": 37}
+    ]});
+    Backend::dispatch(&backend, "set_pro_context", json!({"inventory": inventory}))
+        .await
+        .unwrap();
+    let stored = Backend::dispatch(&backend, "get_pro_context", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(stored, inventory);
+    // 覆盖语义：第二次 set 替换第一次。
+    let next = json!({"map": "另一张图", "layers": []});
+    Backend::dispatch(&backend, "set_pro_context", json!({"inventory": next}))
+        .await
+        .unwrap();
+    assert_eq!(
+        Backend::dispatch(&backend, "get_pro_context", json!({}))
+            .await
+            .unwrap(),
+        next
+    );
+
     // 未配置 LLM 时任务被明确拒绝，而不是静默失败。
     let error = Backend::dispatch(
         &backend,

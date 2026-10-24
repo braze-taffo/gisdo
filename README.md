@@ -34,7 +34,20 @@ npm run build:web          # 构建 Web 前端到 dist-web（VITE_GISDO_API=auto
 - 数据库默认与桌面版同一份（`%LOCALAPPDATA%\GISdo\gisdo.db`），`--db` 可指定独立库；`--app-root` 覆盖 workers/ 脚本定位（默认调试构建取仓库根）。
 - 前端开发（热更新）：`npm run dev:web`（1421 端口，`/api`、`/ws` 代理到 8687）。
 - 传输选择：Tauri 环境自动走 IPC；`VITE_GISDO_API` 指定服务地址（`auto`=同源）；两者皆无则回落演示模式。断线重连后自动全量刷新查询。
-- 监听 127.0.0.1，未内置鉴权（本机 spike 形态）；对外暴露前需加 token。
+- 监听 127.0.0.1；`--token <值>` 可启用鉴权（`/api/invoke` 需 `Authorization: Bearer`，`/ws` 需 `?token=`，health 与静态页面开放，页面 JS 从自身 URL 的 `?token=` 取凭据）。对外暴露前必须加 token。
+
+## ArcGIS/GeoScene Pro 侧边栏插件（GisdoCopilot）
+
+`plugin/GisdoCopilot/` 是 Pro Add-in 薄壳：DockPane（右侧栏）内嵌官方 WebViewBrowser 控件加载上面无头服务托管的 Web 副驾驶，并把当前地图的图层/选择集清单注入规划上下文（`set_pro_context` → `pro_inventory`），规划器直接看到现场数据源。默认拉起独立服务实例（端口 8688 起、每次 Pro 会话随机 token），Pro 退出时结束该进程。
+
+构建与打包（需 .NET 8 SDK 与本机 GeoScene/ArcGIS Pro 安装）：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\package-addin.ps1
+# ArcGIS Pro 机器：加 -ProBin "C:\Program Files\ArcGIS\Pro\bin"
+```
+
+产物 `target\gisdo-copilot\GisdoCopilot.esriAddinX`，双击安装（或 Pro 的 Add-In Manager），从 **GISdo 选项卡 → GISdo 副驾驶** 打开。服务与 Web 目录探测顺序：环境变量 `GISDO_SERVICE_EXE`/`GISDO_WEB_DIR` → `%LOCALAPPDATA%\GISdo\service\` → 本仓库开发构建路径。
 
 面向普通 Windows 用户生成安装版、中文 MSI 和可解压目录版：
 

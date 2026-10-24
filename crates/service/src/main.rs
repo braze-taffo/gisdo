@@ -22,6 +22,7 @@ struct Options {
     port: u16,
     db: Option<PathBuf>,
     static_dir: Option<PathBuf>,
+    token: Option<String>,
     app_root: PathBuf,
 }
 
@@ -30,6 +31,7 @@ fn parse_options() -> Options {
     let mut port: u16 = 8687;
     let mut db: Option<PathBuf> = None;
     let mut static_dir: Option<PathBuf> = None;
+    let mut token: Option<String> = None;
     let mut app_root_arg: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(flag) = args.next() {
@@ -43,6 +45,7 @@ fn parse_options() -> Options {
             }
             "--db" => db = Some(value().into()),
             "--static" => static_dir = Some(value().into()),
+            "--token" => token = Some(value()),
             "--app-root" => app_root_arg = Some(value().into()),
             other => panic!("未知参数：{other}"),
         }
@@ -66,6 +69,7 @@ fn parse_options() -> Options {
         port,
         db,
         static_dir,
+        token,
         app_root,
     }
 }
@@ -131,7 +135,10 @@ async fn main() -> anyhow::Result<()> {
             tracing::info!("未配置 --static；仅提供 API 与事件流");
             None
         });
-    let app = router(backend, static_dir);
+    if options.token.is_some() {
+        tracing::info!("已启用 token 鉴权：/api/invoke 需 Bearer 头，/ws 需 ?token=");
+    }
+    let app = router(backend, static_dir, options.token);
     let addr = format!("{}:{}", options.host, options.port);
     let listener = TcpListener::bind(&addr)
         .await

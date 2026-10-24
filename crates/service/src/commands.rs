@@ -19,7 +19,7 @@ use gisdo_orchestrator::OrchestratorError;
 use gisdo_storage::CredentialStore;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::bridge::command_error;
@@ -243,6 +243,11 @@ impl Backend {
         }
         context["settings"] = serde_json::json!({"output_root":database.load_settings().map_err(command_error)?.output_root});
         drop(database);
+        // Pro 插件同步过的现场数据（图层/选择集清单）并入规划上下文：
+        // planner 把整个 context 序列化进 user message，注入即生效。
+        if let Some(inventory) = self.pro_context.read().await.clone() {
+            context["pro_inventory"] = inventory;
+        }
         let task_id = orchestrator
             .start_task(conversation_id, goal, context)
             .await;
@@ -357,6 +362,15 @@ impl Backend {
             .map_err(command_error)?)
     }
 
+    /// Pro 插件同步现场数据：覆盖式存储最近一次的图层/选择集清单。
+    pub async fn set_pro_context(&self, inventory: Value) {
+        *self.pro_context.write().await = Some(inventory);
+    }
+
+    pub async fn pro_context(&self) -> Option<Value> {
+        self.pro_context.read().await.clone()
+    }
+
     /// 按名 + JSON 参数路由到上面的命令方法；HTTP RPC 与桌面命令共用实现。
     /// 参数命名与前端发送的 camelCase 一致（等价于 Tauri 的参数名转换）。
     pub async fn dispatch(backend: &Arc<Backend>, cmd: &str, args: Value) -> Result<Value, String> {
@@ -443,6 +457,12 @@ impl Backend {
                 let args: SetEngineArgs = parse_args(cmd, args)?;
                 to_value(backend.set_execution_engine(args.engine).await?)
             }
+            "set_pro_context" => {
+                let args: ProContextArgs = parse_args(cmd, args)?;
+                backend.set_pro_context(args.inventory).await;
+                to_value(json!({"stored": true}))
+            }
+            "get_pro_context" => to_value(backend.pro_context().await),
             _ => Err(format!("未知命令：{cmd}")),
         }
     }
@@ -582,4 +602,9 @@ struct ProbeRuntimeArgs {
 #[serde(rename_all = "camelCase")]
 struct SetEngineArgs {
     engine: ExecutionEngine,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProContextArgs {
+    inventory: Value,
 }

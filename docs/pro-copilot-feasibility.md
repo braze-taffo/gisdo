@@ -4,7 +4,20 @@
 > "C# 插件壳 + WebView 承载现有 React UI + Rust 无头服务 + 沿用 Python Worker"
 > 的组合，预计 2-3 周出可用版本。
 >
-> **更新（同日）：阶段 0 已完成落地**——后端下沉为 `crates/service`
+> **更新（同日）②：阶段 1 插件壳已落地**——`plugin/GisdoCopilot/`（C# Add-in，
+> 本机编译通过）：DockPane + 官方 WebViewBrowser（实测确认公开类型
+> `ArcGIS.Desktop.Framework.Controls.WebViewBrowser` 直接继承
+> `Microsoft.Web.WebView2.Wpf.WebView2`，完整 WebView2 API 可用）；
+> ServiceHost 拉起带 token 的 gisdo-service（8688 起逐端口探测，外来
+> 实例占用则跳过，Pro 退出杀进程）；「同步图层」把当前地图图层/选择集
+> 注入 `set_pro_context` → 规划上下文 `pro_inventory`（planner 整体序列化
+> context，注入即生效）。服务侧同步加了 `--token` 鉴权（invoke Bearer /
+> ws ?token=，health 与静态页开放，页面 JS 从 URL 取 token）并已端到端
+> 实测：401/200 语义、带 token 页面在浏览器完成 authed bootstrap + WS
+> 事件推送全通。`scripts/package-addin.ps1` 打包出
+> `target/gisdo-copilot/GisdoCopilot.esriAddinX`；在真实 GeoScene Pro 里
+> 的安装运行待人工验证（DAML 声明已按 3.5 模板写就）。
+> **更新（同日）①：阶段 0 已完成落地**——后端下沉为 `crates/service`
 > （`gisdo-service`，Tauri 零依赖），新增 `gisdo-service` 无头二进制
 > （`POST /api/invoke` RPC + `/ws` 事件流 + 静态托管），前端
 > `src/transport.ts` 三态传输（Tauri IPC / HTTP+WS / 演示）。桌面壳
@@ -86,8 +99,11 @@ Python Worker 原样复用（唯一变化：由插件环境用 Pro 自带解释�
   同名同构；可托管 dist-web）+ api.ts/hooks.ts 换 HTTP/WS transport，
   已在普通浏览器验证数据/事件/任务提交闭环（成功规划腿待 LLM 订阅恢复后复验）。
   这一步独立有价值（也解锁未来 Web 部署/远程 Worker 的可能），且是插件的地基。
-- **阶段 1（插件壳，3-5 天）**：C# DockPane + WebViewBrowser 加载同一前端；
-  最小上下文注入（当前图层数据源列表 → data_inventory）。
+- **阶段 1（插件壳，3-5 天）✅ 已落地（代码完成，真机安装待人工验证）**：
+  C# DockPane + 官方 WebViewBrowser（实测公开类型存在且继承原生 WebView2）
+  加载同一前端；最小上下文注入已实现（`set_pro_context` → `pro_inventory`，
+  含图层名/URI/类型/可见性/选择计数）。服务侧 token 鉴权同批落地。
+  产物 `target/gisdo-copilot/GisdoCopilot.esriAddinX`。
 - **阶段 2（深度集成）**：输出 addToMap、选择集上下文、needs_input 交互流、
   GeoScene/ArcGIS 双程序集编译与版本适配。
 - **阶段 3（打包分发）**：`.esriAddinX` + 服务安装器（NSIS 合一安装），

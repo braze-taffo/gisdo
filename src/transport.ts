@@ -123,15 +123,26 @@ export function toWsUrl(baseUrl: string): string {
   throw new Error(`VITE_GISDO_API 必须是 http(s) 地址或 "auto"：${baseUrl}`);
 }
 
-export function createHttpTransport(baseUrl: string): BackendTransport {
+/** 无头服务启用 --token 时的凭据：构建注入（VITE_GISDO_TOKEN）或页面 URL ?token=（Pro 插件场景）。 */
+function currentToken(): string | null {
+  const fromEnv = import.meta.env.VITE_GISDO_TOKEN;
+  if (fromEnv) return fromEnv;
+  if (typeof window !== "undefined" && window.location.protocol.startsWith("http")) {
+    return new URLSearchParams(window.location.search).get("token");
+  }
+  return null;
+}
+
+export function createHttpTransport(baseUrl: string, token?: string | null): BackendTransport {
   const origin = baseUrl.replace(/\/+$/, "");
-  const wsUrl = toWsUrl(baseUrl);
+  const authHeaders = token ? { authorization: `Bearer ${token}` } : undefined;
+  const wsUrl = token ? `${toWsUrl(baseUrl)}?token=${encodeURIComponent(token)}` : toWsUrl(baseUrl);
   return {
     kind: "http",
     invoke: async (command, args) => {
       const response = await fetch(`${origin}/api/invoke`, {
         method: "POST",
-        headers: { "content-type": "application/json" },
+        headers: { "content-type": "application/json", ...authHeaders },
         body: JSON.stringify({ cmd: command, args: args ?? {} }),
       });
       if (!response.ok) throw new Error(`后端请求失败（HTTP ${response.status}）`);
@@ -162,7 +173,7 @@ export function getTransport(): BackendTransport {
     cachedTransport = tauriTransport;
   } else {
     const base = resolveHttpBase();
-    cachedTransport = base ? createHttpTransport(base) : demoTransport;
+    cachedTransport = base ? createHttpTransport(base, currentToken()) : demoTransport;
   }
   return cachedTransport;
 }

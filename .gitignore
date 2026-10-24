@@ -2,6 +2,8 @@
 /node_modules/
 /dist/
 /dist-web/
+/plugin/*/bin/
+/plugin/*/obj/
 /.idea/
 /.vscode/
 *.log

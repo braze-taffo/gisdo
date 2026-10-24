@@ -49,6 +49,10 @@ pub struct Backend {
     pub retired: Mutex<Vec<Arc<LiveOrchestrator>>>,
     pub registry: Arc<ToolRegistry>,
     pub app_root: PathBuf,
+    /// Pro 插件注入的现场数据（当前地图图层/选择集清单）。随后的
+    /// start_task 会把它并入 context["pro_inventory"]，整体序列化进
+    /// 规划 user message——规划器据此跳过"猜路径"直接用现场数据源。
+    pub pro_context: RwLock<Option<serde_json::Value>>,
     events: broadcast::Sender<OutboundEvent>,
 }
 
@@ -67,6 +71,7 @@ impl Backend {
             retired: Mutex::new(Vec::new()),
             registry,
             app_root,
+            pro_context: RwLock::new(None),
             events,
         })
     }

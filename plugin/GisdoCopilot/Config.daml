@@ -1,0 +1,31 @@
+<ArcGIS defaultAssembly="GisdoCopilot.dll" defaultNamespace="GisdoCopilot" xmlns="http://schemas.esri.com/DADF/Registry">
+  <AddInInfo id="{8f4d2c31-9b6e-4a57-b1c8-2d94e7a6c053}" version="1.0" desktopVersion="3.5.0">
+    <Name>GISdo 副驾驶</Name>
+    <Description>在 Pro 侧边栏使用 GISdo 智能地理处理副驾驶：规划、确认、执行、汇报全程不离开 Pro。</Description>
+    <Provider>GISdo</Provider>
+  </AddInInfo>
+  <modules>
+    <insertModule id="GisdoCopilot_Module" className="Module1" autoLoad="true" caption="GISdo 副驾驶">
+      <controls>
+        <button id="GisdoCopilot_ShowButton" caption="GISdo 副驾驶" className="ShowCopilotButton" loadOnClick="true">
+          <tooltip heading="GISdo 副驾驶">打开 GISdo 副驾驶侧边栏</tooltip>
+        </button>
+      </controls>
+      <dockPanes>
+        <dockPane id="GisdoCopilot_CopilotPane" className="CopilotDockPaneViewModel" caption="GISdo 副驾驶" dock="right" initialWidth="460">
+          <content className="CopilotDockPaneView" />
+        </dockPane>
+      </dockPanes>
+      <tabs>
+        <tab id="GisdoCopilot_Tab" caption="GISdo">
+          <group refID="GisdoCopilot_Group" />
+        </tab>
+      </tabs>
+      <groups>
+        <group id="GisdoCopilot_Group" caption="副驾驶" appearsOnBottomPanel="true" warningInteractionMode="select">
+          <button refID="GisdoCopilot_ShowButton" />
+        </group>
+      </groups>
+    </insertModule>
+  </modules>
+</ArcGIS>

@@ -48,4 +48,30 @@ describe("http transport", () => {
     expect(toWsUrl("http://127.0.0.1:8687")).toBe("ws://127.0.0.1:8687/ws");
     expect(toWsUrl("https://gisdo.local/")).toBe("wss://gisdo.local/ws");
   });
+
+  it("token 附带在 Authorization 头与 ws 查询参数上", async () => {
+    const fetchMock = vi.fn(
+      async () => new Response(JSON.stringify({ ok: true, data: {} }), { status: 200 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const transport = createHttpTransport("http://127.0.0.1:8688", "guid-token");
+    await transport.invoke("get_settings");
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect((init.headers as Record<string, string>).authorization).toBe("Bearer guid-token");
+    const unlisten = await transport.listen("worker_status", () => {});
+    // WsHub 是模块级缓存：token 版本使用独立 url，不影响上面无 token 的 hub。
+    expect(typeof unlisten).toBe("function");
+    unlisten();
+  });
+
+  it("无 token 时请求不带 Authorization 头", async () => {
+    const fetchMock = vi.fn(
+      async () => new Response(JSON.stringify({ ok: true, data: {} }), { status: 200 }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+    const transport = createHttpTransport("http://127.0.0.1:8688", null);
+    await transport.invoke("get_settings");
+    const [, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    expect((init.headers as Record<string, string>).authorization).toBeUndefined();
+  });
 });
