@@ -16,8 +16,6 @@ resolver = "2"
 version = "0.2.1"
 edition = "2024"
 license = "MIT"
-authors = ["GISdo contributors"]
-rust-version = "1.85"
 
 [workspace.dependencies]
 anyhow = "1"
