@@ -77,6 +77,192 @@ pub struct ToolSpec {
 /// 活元数据校验兜底（工具不存在会报 ProtocolError 并触发重规划）。
 /// 逐工具对照 ArcMap 10.8.1 文档核实的 Pro 专属名单（2026-10 审查）。
 /// 名单之外的老版本差异仍由 Worker 执行期活元数据校验兜底。
+/// 组合输出：工具的真实产物路径由两个输入参数拼出（目录 + 名称），
+/// 可选的派生参数模型通常不回填。校验时按 (部件A, 部件B) 合成产物路径，
+/// 供下游"工作空间/要素数据集"类输入做链式豁免。键为工具短名。
+const COMPOSED_OUTPUTS: &[(&str, &str, &str, &str)] = &[
+    (
+        "CreateFileGDB",
+        "out_file_gdb",
+        "out_folder_path",
+        "out_name",
+    ),
+    (
+        "CreateMobileGDB",
+        "out_mobile_gdb",
+        "out_folder_path",
+        "out_name",
+    ),
+    ("CreateFolder", "out_folder", "out_folder_path", "out_name"),
+    (
+        "CreateFeatureDataset",
+        "out_dataset",
+        "out_dataset_path",
+        "out_name",
+    ),
+    (
+        "CreateFeatureclass",
+        "out_feature_class",
+        "out_path",
+        "out_name",
+    ),
+    ("CreateTable", "out_table", "out_path", "out_name"),
+    (
+        "CreateMosaicDataset",
+        "out_mosaic_dataset",
+        "in_workspace",
+        "in_mosaicdataset_name",
+    ),
+    (
+        "CreateRandomPoints",
+        "out_feature_class",
+        "out_path",
+        "out_name",
+    ),
+    ("CreateRandomRaster", "out_raster", "out_path", "out_name"),
+];
+
+/// 纯内存图层/表视图类型：作为 Output 参数出现时（例如 MakeFeatureLayer.out_layer），
+/// 接收的是内存图层名而非磁盘文件路径，不应要求绝对路径，并应纳入 derived_outputs 供下游链式引用。
+const MEMORY_LAYER_OUTPUT_DATATYPES: &[&str] = &[
+    "Feature Layer",
+    "Table View",
+    "Raster Layer",
+    "Mosaic Layer",
+    "Layer",
+    "GPFeatureLayer",
+    "GPRasterLayer",
+    "GPTableView",
+    "GPLayer",
+    "要素图层",
+    "表视图",
+    "栅格图层",
+    "镶嵌图层",
+    "图层",
+];
+
+/// 路径比较键：小写 + 统一反斜杠 + 去除末尾多余分隔符。
+/// 计划里模型常混用 / 与 \，精确字符串比较会把同一位置当成两个路径。
+fn path_key(value: &str) -> String {
+    let normalized = value.trim().to_lowercase().replace('/', "\\");
+    if normalized.len() > 3 {
+        normalized.trim_end_matches('\\').to_owned()
+    } else {
+        normalized
+    }
+}
+
+/// 若路径指向 File/Personal/Enterprise Geodatabase（.gdb/.mdb/.sde）内部元素，
+/// 返回该地理数据库容器路径。ArcGIS 库内要素类不是独立的 OS 文件，
+/// Rust 侧只能校验其宿主工作空间存在，具体要素类存在性交给 Worker 的 arcpy.Exists。
+fn workspace_container(path: &Path) -> Option<PathBuf> {
+    let mut current = path.parent();
+    while let Some(ancestor) = current {
+        if let Some(name) = ancestor.file_name().and_then(|value| value.to_str()) {
+            let lower = name.to_ascii_lowercase();
+            if lower.ends_with(".gdb") || lower.ends_with(".mdb") || lower.ends_with(".sde") {
+                return Some(ancestor.to_path_buf());
+            }
+        }
+        current = ancestor.parent();
+    }
+    None
+}
+
+fn input_exists_or_workspace(path: &Path, created_keys: &BTreeSet<String>) -> bool {
+    if path.exists() {
+        return true;
+    }
+    let key = path_key(&path.to_string_lossy());
+    if created_keys.contains(&key) {
+        return true;
+    }
+    if let Some(workspace) = workspace_container(path) {
+        let ws_key = path_key(&workspace.to_string_lossy());
+        if workspace.exists() || created_keys.contains(&ws_key) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 混合类型参数（既可填范围/数值字符串，又可填数据集路径，如 management.Clip.rectangle）
+/// 仅在取值明显长得像文件系统路径时做存在性校验，避免把 "0 0 100 100" 误杀成 MissingInput。
+fn looks_like_filesystem_path(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let has_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    if has_drive || trimmed.starts_with("\\\\") {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    [
+        ".shp", ".gdb", ".mdb", ".sde", ".tif", ".tiff", ".img", ".dbf", ".csv", ".gpkg",
+        ".geojson", ".lyr", ".lyrx",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
+fn is_in_place_write_tool(short_name: &str, has_derived_outputs: bool) -> bool {
+    if COMPOSED_OUTPUTS
+        .iter()
+        .any(|(tool, _, _, _)| *tool == short_name)
+    {
+        return true;
+    }
+    if !has_derived_outputs {
+        return false;
+    }
+    if short_name.starts_with("Make")
+        || short_name.starts_with("SelectLayerBy")
+        || short_name.starts_with("Get")
+    {
+        return false;
+    }
+    [
+        "Add",
+        "Alter",
+        "Append",
+        "Assign",
+        "Calculate",
+        "Change",
+        "Create",
+        "Delete",
+        "Disable",
+        "Enable",
+        "Import",
+        "Join",
+        "Migrate",
+        "Recalculate",
+        "Remove",
+        "Rename",
+        "Repair",
+        "Set",
+        "Split",
+        "Truncate",
+        "Update",
+        "Upgrade",
+    ]
+    .iter()
+    .any(|prefix| short_name.starts_with(prefix))
+        || matches!(
+            short_name,
+            "Near"
+                | "PairwiseIntegrate"
+                | "FeatureClassToGeodatabase"
+                | "TableToGeodatabase"
+                | "RasterToGeodatabase"
+                | "CADToGeodatabase"
+        )
+}
+
 const PRO_ONLY_TOOLS: &[&str] = &[
     "PairwiseBuffer",
     "PairwiseClip",
@@ -156,6 +342,9 @@ const PRO_ONLY_TOOLS: &[&str] = &[
 #[derive(Debug, Clone, Default)]
 pub struct ToolRegistry {
     tools: HashMap<String, ToolSpec>,
+    /// 混合输入参数（datatype 同时允许值类型与数据集路径，如 management.Clip.rectangle）：
+    /// 仅当参数取值明显为文件路径时才要求磁盘存在。
+    hybrid_inputs: HashMap<String, BTreeSet<String>>,
 }
 
 impl ToolRegistry {
@@ -165,6 +354,7 @@ impl ToolRegistry {
                 .into_iter()
                 .map(|spec| (spec.name.clone(), spec))
                 .collect(),
+            hybrid_inputs: HashMap::new(),
         }
     }
 
@@ -239,7 +429,7 @@ impl ToolRegistry {
         .map(
             |(name, runtimes, required, inputs, outputs, write, validation)| ToolSpec {
                 name: name.into(),
-                runtimes: runtimes.iter().copied().collect(),
+                runtimes: runtimes.to_vec(),
                 required_params: required.into_iter().map(str::to_owned).collect(),
                 input_params: inputs.into_iter().map(str::to_owned).collect(),
                 output_params: outputs.into_iter().map(str::to_owned).collect(),
@@ -276,16 +466,21 @@ impl ToolRegistry {
                     .unwrap_or_default();
                 let mut required = Vec::new();
                 let mut inputs = Vec::new();
+                let mut hybrid = BTreeSet::new();
                 let mut outputs = Vec::new();
                 let mut derived = Vec::new();
                 for param in params {
                     let Some(param_name) = param.get("name").and_then(Value::as_str) else {
                         continue;
                     };
+                    let datatype = param.get("datatype");
                     match param.get("direction").and_then(Value::as_str) {
                         Some("Input") => {
-                            if is_path_like_datatype(param.get("datatype")) {
+                            if is_path_like_datatype(datatype) {
                                 inputs.push(param_name.to_owned());
+                                if is_hybrid_datatype(datatype) {
+                                    hybrid.insert(param_name.to_owned());
+                                }
                             }
                             if param
                                 .get("required")
@@ -296,11 +491,12 @@ impl ToolRegistry {
                             }
                         }
                         Some("Output") => {
-                            if param
+                            let is_derived = param
                                 .get("derived")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false)
-                            {
+                                || is_memory_layer_output_datatype(datatype);
+                            if is_derived {
                                 derived.push(param_name.to_owned());
                             } else {
                                 outputs.push(param_name.to_owned());
@@ -316,9 +512,10 @@ impl ToolRegistry {
                         _ => {}
                     }
                 }
-                let write = !outputs.is_empty();
+                let write =
+                    !outputs.is_empty() || is_in_place_write_tool(short_name, !derived.is_empty());
                 let destructive = short_name.starts_with("Delete") || short_name == "TruncateTable";
-                let default_validation = if write {
+                let default_validation = if !outputs.is_empty() {
                     ValidationPolicy::Dataset
                 } else {
                     ValidationPolicy::None
@@ -329,6 +526,9 @@ impl ToolRegistry {
                 let mut runtimes = vec![gisdo_domain::RuntimeKind::Pro];
                 if !PRO_ONLY_TOOLS.contains(&short_name) {
                     runtimes.push(gisdo_domain::RuntimeKind::Arcmap);
+                }
+                if !hybrid.is_empty() {
+                    self.hybrid_inputs.insert(name.clone(), hybrid);
                 }
                 self.tools.insert(
                     name.clone(),
@@ -397,9 +597,15 @@ impl ToolRegistry {
             }
         }
         if check_files {
+            let empty_created = BTreeSet::new();
+            let hybrids = self.hybrid_inputs.get(&step.tool);
             for key in &spec.input_params {
+                let is_hybrid = hybrids.is_some_and(|set| set.contains(key));
                 for path in parameter_paths(params.and_then(|p| p.get(key))) {
-                    if !path.exists() {
+                    if is_hybrid && !looks_like_filesystem_path(&path.to_string_lossy()) {
+                        continue;
+                    }
+                    if !input_exists_or_workspace(&path, &empty_created) {
                         return Err(SafetyError::MissingInput(path));
                     }
                 }
@@ -427,7 +633,9 @@ impl ToolRegistry {
         Ok(outputs.into_iter().collect())
     }
 
-    /// 计划中所有派生输出参数的取值（图层名/视图名等内存对象引用）。
+    /// 计划中所有派生输出参数的取值（图层名/视图名等内存对象引用），
+    /// 加上组合输出合成的产物路径（如 CreateFileGDB 的 folder+name）。
+    /// 返回值统一用 [`path_key`] 归一（小写 + 反斜杠），与输入侧同样归一后比较。
     pub fn derived_output_values(&self, plan: &TaskPlan) -> Result<Vec<String>, SafetyError> {
         let mut values = BTreeSet::new();
         for step in &plan.steps {
@@ -437,7 +645,21 @@ impl ToolRegistry {
             let params = step.params.as_object();
             for key in &spec.derived_outputs {
                 if let Some(value) = params.and_then(|p| p.get(key)).and_then(Value::as_str) {
-                    values.insert(value.to_owned());
+                    values.insert(path_key(value));
+                }
+            }
+            // 组合输出：产物路径 = join(部件A, 部件B)。派生参数是可选的、
+            // 模型通常不回填，但下游"工作空间"输入仍要能豁免存在性校验。
+            let short_name = step.tool.rsplit('.').next().unwrap_or(&step.tool);
+            for (tool, _, part_a, part_b) in COMPOSED_OUTPUTS {
+                if *tool != short_name {
+                    continue;
+                }
+                let folder = params.and_then(|p| p.get(*part_a)).and_then(Value::as_str);
+                let name = params.and_then(|p| p.get(*part_b)).and_then(Value::as_str);
+                if let (Some(folder), Some(name)) = (folder, name) {
+                    let joined = Path::new(folder).join(name);
+                    values.insert(path_key(&joined.to_string_lossy()));
                 }
             }
         }
@@ -451,8 +673,15 @@ impl ToolRegistry {
                 .get(&step.tool)
                 .ok_or_else(|| SafetyError::UnknownTool(step.tool.clone()))?;
             let params = step.params.as_object();
+            let hybrids = self.hybrid_inputs.get(&step.tool);
             for key in &spec.input_params {
-                inputs.extend(parameter_paths(params.and_then(|values| values.get(key))));
+                let is_hybrid = hybrids.is_some_and(|set| set.contains(key));
+                for path in parameter_paths(params.and_then(|values| values.get(key))) {
+                    if is_hybrid && !looks_like_filesystem_path(&path.to_string_lossy()) {
+                        continue;
+                    }
+                    inputs.insert(path);
+                }
             }
         }
         Ok(inputs.into_iter().collect())
@@ -686,11 +915,8 @@ const VALUE_LIKE_DATATYPES: &[&str] = &[
     "Weighted Pair Table",
 ];
 
-/// 判断参数 datatype 是否指向文件系统位置。字符串可含 `|` 分隔多类型，
-/// 数组同理；任一组件命中即按路径处理。缺失或为空按路径类处理（保守），
-/// 未识别的非空类型按值处理——存在性由 Worker 执行期的活元数据校验兜底。
-fn is_path_like_datatype(datatype: Option<&Value>) -> bool {
-    let mut components: Vec<&str> = Vec::new();
+fn datatype_components(datatype: Option<&Value>) -> Vec<&str> {
+    let mut components = Vec::new();
     match datatype {
         Some(Value::String(text)) => {
             components.extend(text.split('|').map(str::trim));
@@ -702,15 +928,50 @@ fn is_path_like_datatype(datatype: Option<&Value>) -> bool {
                 }
             }
         }
-        _ => return true,
+        _ => {}
     }
     components.retain(|component| !component.is_empty());
+    components
+}
+
+/// 判断参数 datatype 是否指向文件系统位置。字符串可含 `|` 分隔多类型，
+/// 数组同理；任一组件命中即按路径处理。缺失或为空按路径类处理（保守），
+/// 未识别的非空类型按值处理——存在性由 Worker 执行期的活元数据校验兜底。
+fn is_path_like_datatype(datatype: Option<&Value>) -> bool {
+    let components = datatype_components(datatype);
     if components.is_empty() {
         return true;
     }
     components
         .iter()
         .any(|component| PATH_LIKE_DATATYPES.contains(component))
+}
+
+/// 输出参数是否仅表示内存图层/视图（非磁盘文件），例如 MakeFeatureLayer.out_layer。
+fn is_memory_layer_output_datatype(datatype: Option<&Value>) -> bool {
+    let components = datatype_components(datatype);
+    !components.is_empty()
+        && components
+            .iter()
+            .all(|component| MEMORY_LAYER_OUTPUT_DATATYPES.contains(component))
+}
+
+/// 输入参数是否同时接受值类型（如包络矩形/字符串）和路径类型（如要素类）。
+fn is_hybrid_datatype(datatype: Option<&Value>) -> bool {
+    let components = datatype_components(datatype);
+    if components.is_empty() {
+        return false;
+    }
+    let has_path = components
+        .iter()
+        .any(|component| PATH_LIKE_DATATYPES.contains(component));
+    let has_value = components.iter().any(|component| {
+        VALUE_LIKE_DATATYPES.contains(component)
+            || VALUE_LIKE_DATATYPES
+                .iter()
+                .any(|known| known.eq_ignore_ascii_case(component))
+    });
+    has_path && has_value
 }
 
 pub fn validate_new_output(path: &Path) -> Result<(), SafetyError> {
@@ -806,12 +1067,15 @@ pub fn validate_plan(
         for output in &inferred {
             validate_new_output(output)?;
         }
-        // 图层链：引用本计划派生输出（内存图层/视图）的输入不存在于磁盘是正常的。
-        let derived_values = registry.derived_output_values(plan)?;
+        // 统一归一化所有“本计划内上游将生成的路径/内存图层”，避免斜杠或大小写差异导致误判，
+        // 同时支持 .gdb/.mdb/.sde 内部要素类引用（宿主持有容器存在或上游创建即可放行）。
+        let mut created_keys: BTreeSet<String> =
+            registry.derived_output_values(plan)?.into_iter().collect();
+        for output in &inferred {
+            created_keys.insert(path_key(&output.to_string_lossy()));
+        }
         for input in registry.inferred_inputs(plan)? {
-            let as_string = input.to_string_lossy().into_owned();
-            if !input.exists() && !inferred.contains(&input) && !derived_values.contains(&as_string)
-            {
+            if !input_exists_or_workspace(&input, &created_keys) {
                 return Err(SafetyError::MissingInput(input));
             }
         }
@@ -1008,6 +1272,144 @@ mod tests {
             }),
         );
         assert!(registry.validate_step(&calc, true).is_ok());
+    }
+
+    #[test]
+    fn composed_output_chains_into_downstream_workspace_input() {
+        // CreateFileGDB(folder, name) → FeatureClassToGeodatabase 的
+        // Output_Geodatabase（Input 方向的工作空间）。派生参数不回填、
+        // 下游引用的路径分隔符与 folder 参数不一致（/ vs \），都必须放行。
+        let registry = inventory_registry();
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("bldgs.shp");
+        fs::write(&source, b"shapefile").unwrap();
+        let folder = temp.path().join("outputs");
+        fs::create_dir(&folder).unwrap();
+        let folder_posix = folder.to_string_lossy().replace('\\', "/");
+        let _gdb = folder.join("test_20261024.gdb");
+        let create = pro_step(
+            "create_gdb",
+            "management.CreateFileGDB",
+            json!({
+                "out_folder_path": folder_posix,
+                "out_name": "test_20261024.gdb",
+            }),
+        );
+        let mut import = pro_step(
+            "import",
+            "conversion.FeatureClassToGeodatabase",
+            json!({
+                "Input_Features": source,
+                // 故意用正斜杠：与 join 合成的反斜杠路径在归一化后应相等。
+                "Output_Geodatabase": format!("{}/test_20261024.gdb", folder_posix),
+            }),
+        );
+        import.depends_on = vec!["create_gdb".into()];
+        let task = TaskPlan {
+            version: 1,
+            id: Uuid::nil(),
+            goal: "import".into(),
+            expected_outputs: vec![],
+            steps: vec![create, import],
+        };
+        assert!(
+            validate_plan(&task, &registry, true).is_ok(),
+            "组合输出应豁免下游工作空间输入的存在性校验"
+        );
+    }
+
+    #[test]
+    fn gdb_interior_feature_classes_and_memory_layer_chains_pass_validation() {
+        let registry = inventory_registry();
+        let temp = tempfile::tempdir().unwrap();
+        let gdb = temp.path().join("city.gdb");
+        fs::create_dir(&gdb).unwrap();
+        // .gdb 内部要素类在 OS 上不是物理文件，但宿主 .gdb 存在应放行。
+        let fc_in = gdb.join("buildings");
+        let fc_out = gdb.join("buildings_sel");
+        let make_lyr = pro_step(
+            "make_lyr",
+            "management.MakeFeatureLayer",
+            json!({
+                "in_features": fc_in,
+                "out_layer": "bldg_lyr",
+            }),
+        );
+        let mut select = pro_step(
+            "select",
+            "management.SelectLayerByAttribute",
+            json!({
+                "in_layer_or_view": "bldg_lyr",
+                "selection_type": "NEW_SELECTION",
+                "where_clause": "HEIGHT > 30",
+            }),
+        );
+        select.depends_on = vec!["make_lyr".into()];
+        let mut copy = pro_step(
+            "copy",
+            "management.CopyFeatures",
+            json!({
+                "in_features": "bldg_lyr",
+                "out_feature_class": fc_out,
+            }),
+        );
+        copy.depends_on = vec!["select".into()];
+        let task = TaskPlan {
+            version: 1,
+            id: Uuid::nil(),
+            goal: "filter buildings".into(),
+            expected_outputs: vec![fc_out],
+            steps: vec![make_lyr, select, copy],
+        };
+        assert!(
+            validate_plan(&task, &registry, true).is_ok(),
+            "GDB 内要素类 + MakeFeatureLayer 内存图层链应通过安全校验"
+        );
+    }
+
+    #[test]
+    fn hybrid_extent_param_does_not_fail_as_missing_input() {
+        let registry = inventory_registry();
+        let temp = tempfile::tempdir().unwrap();
+        let raster = temp.path().join("dem.tif");
+        fs::write(&raster, b"tif").unwrap();
+        let out_raster = temp.path().join("dem_clip.tif");
+        let clip = pro_step(
+            "clip_raster",
+            "management.Clip",
+            json!({
+                "in_raster": raster,
+                "rectangle": "113.0 23.0 114.0 24.0",
+                "out_raster": out_raster,
+            }),
+        );
+        assert!(
+            registry.validate_step(&clip, true).is_ok(),
+            "包络矩形字符串不应被误判为缺失文件路径"
+        );
+    }
+
+    #[test]
+    fn in_place_and_creation_tools_are_marked_as_writes() {
+        let registry = inventory_registry();
+        for tool in [
+            "management.CreateFileGDB",
+            "management.CreateFeatureclass",
+            "management.AddField",
+            "management.CalculateField",
+            "management.Append",
+            "conversion.FeatureClassToGeodatabase",
+        ] {
+            assert_eq!(registry.is_write(tool), Some(true), "{tool} 应标为写操作");
+        }
+        assert_eq!(
+            registry.is_write("management.MakeFeatureLayer"),
+            Some(false)
+        );
+        assert_eq!(
+            registry.is_write("management.SelectLayerByAttribute"),
+            Some(false)
+        );
     }
 
     #[test]

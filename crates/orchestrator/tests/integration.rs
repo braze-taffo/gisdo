@@ -198,12 +198,14 @@ fn write_registry() -> Arc<ToolRegistry> {
     }]))
 }
 
+type TestOrchestrator = Orchestrator<FakePlanner, FakeBackend, FakeReporter>;
+
 fn orchestrator(
     planner: FakePlanner,
     backend: FakeBackend,
     registry: Arc<ToolRegistry>,
 ) -> (
-    Arc<Orchestrator<FakePlanner, FakeBackend, FakeReporter>>,
+    Arc<TestOrchestrator>,
     broadcast::Receiver<OrchestratorEvent>,
     Arc<FakeBackend>,
 ) {
@@ -238,16 +240,6 @@ async fn wait_status(
         .map(|record| record.status)
         .unwrap_or(TaskStatus::Failed);
     panic!("状态等待超时，最后状态 {status:?}")
-}
-
-async fn next_event(
-    events: &mut broadcast::Receiver<OrchestratorEvent>,
-    timeout: Duration,
-) -> OrchestratorEvent {
-    tokio::time::timeout(timeout, events.recv())
-        .await
-        .expect("事件等待超时")
-        .expect("事件通道关闭")
 }
 
 async fn next_event_matching(
@@ -652,4 +644,97 @@ async fn partial_wave_failure_preserves_successful_steps_and_feeds_back() {
     assert!(executed.contains(&"s_native".to_string()));
     assert!(executed.contains(&"s_pro".to_string()));
     assert!(executed.contains(&"s_native2".to_string()));
+}
+
+#[tokio::test]
+async fn safety_validation_error_triggers_replan_and_completes() {
+    let dir = tempfile::tempdir().unwrap();
+    let bad_plan = TaskPlan {
+        version: 1,
+        id: Uuid::new_v4(),
+        goal: "bad-first".into(),
+        expected_outputs: vec![],
+        steps: vec![PlanStep {
+            id: "bad_step".into(),
+            stage: None,
+            requirement_refs: vec![],
+            runtime: RuntimeKind::Native,
+            tool: "hallucinated.Tool".into(),
+            params: json!({}),
+            depends_on: vec![],
+            validation: ValidationPolicy::None,
+        }],
+    };
+    let good_plan = write_plan(dir.path(), "good_step");
+    let planner = Arc::new(FakePlanner::new(vec![
+        outcome(bad_plan),
+        outcome(good_plan),
+    ]));
+    let backend = Arc::new(FakeBackend::default());
+    let orchestrator = Orchestrator::new(
+        planner.clone(),
+        backend.clone(),
+        Arc::new(FakeReporter),
+        write_registry(),
+        AutonomyMode::Autonomous,
+    );
+    let task_id = orchestrator
+        .start_task(None, "goal".into(), json!({"goal":"goal"}))
+        .await;
+    let status = wait_status(&orchestrator, task_id, |status| {
+        matches!(status, TaskStatus::Completed | TaskStatus::Failed)
+    })
+    .await;
+    assert_eq!(status, TaskStatus::Completed);
+    assert_eq!(
+        planner.call_count().await,
+        2,
+        "安全校验失败应触发重规划自纠"
+    );
+    assert_eq!(backend.executed_ids().await, vec!["good_step".to_string()]);
+    let ctx = planner.last_context().await;
+    assert!(
+        ctx["previous_failure"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("hallucinated.Tool")
+    );
+}
+
+#[tokio::test]
+async fn direct_answer_outcome_completes_without_execution() {
+    let planner = FakePlanner::new(vec![Ok(PlannedOutcome {
+        outcome: PlanOutcome::Answer {
+            content: "当前目录共有 2 个 WGS84 要素类。".into(),
+        },
+        metrics: None,
+    })]);
+    let (orchestrator, mut events, backend) =
+        orchestrator(planner, FakeBackend::default(), write_registry());
+    let task_id = orchestrator
+        .start_task(
+            None,
+            "这里有什么数据？".into(),
+            json!({"goal":"这里有什么数据？"}),
+        )
+        .await;
+    let status = wait_status(&orchestrator, task_id, |status| {
+        matches!(status, TaskStatus::Completed | TaskStatus::Failed)
+    })
+    .await;
+    assert_eq!(status, TaskStatus::Completed);
+    assert!(backend.executed_ids().await.is_empty());
+    let event = next_event_matching(&mut events, Duration::from_secs(5), |event| {
+        matches!(event, OrchestratorEvent::TaskCompleted { .. })
+    })
+    .await;
+    match event {
+        OrchestratorEvent::TaskCompleted {
+            report, results, ..
+        } => {
+            assert!(report.contains("WGS84"));
+            assert!(results.is_empty());
+        }
+        other => panic!("期望 TaskCompleted，实际 {other:?}"),
+    }
 }

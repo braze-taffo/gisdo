@@ -28,7 +28,7 @@ use tokio::sync::{Mutex, broadcast, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-pub const MAX_REPLANS: u8 = 1;
+pub const MAX_REPLANS: u8 = 2;
 
 mod context;
 mod dag;
@@ -359,6 +359,14 @@ impl<P: Planner + 'static, B: ExecutionBackend + 'static, R: Reporter + 'static>
                 inventory_ready = true;
             }
             self.set_status(task_id, TaskStatus::Planning).await?;
+            let _ = self.events.send(OrchestratorEvent::LogLine {
+                task_id,
+                line: if replans == 0 {
+                    "正在制定处理方案…".into()
+                } else {
+                    format!("正在根据上一步校验反馈修正方案（第 {replans} 次重规划）…")
+                },
+            });
             // 规划期也要能被取消：LLM 请求最长跑满 ai_timeout，不能让
             // cancel 只对执行期生效。注意错误不用 ? 直接传播——规划期错误
             // 同样要进 replan 预算（MAX_REPLANS 兜底）。
@@ -370,6 +378,10 @@ impl<P: Planner + 'static, B: ExecutionBackend + 'static, R: Reporter + 'static>
                 Ok(planned) => planned,
                 Err(error) if replans < MAX_REPLANS && is_replannable(&error) => {
                     replans += 1;
+                    let _ = self.events.send(OrchestratorEvent::LogLine {
+                        task_id,
+                        line: format!("规划调用异常（{error}），正在自动重试…"),
+                    });
                     inject_replan_feedback(
                         task_id,
                         &mut context,
@@ -398,9 +410,41 @@ impl<P: Planner + 'static, B: ExecutionBackend + 'static, R: Reporter + 'static>
                     inventory_ready = false;
                     continue;
                 }
+                PlanOutcome::Answer { content } => {
+                    self.set_status(task_id, TaskStatus::Completed).await?;
+                    let _ = self.events.send(OrchestratorEvent::TaskCompleted {
+                        task_id,
+                        report: content,
+                        results: Vec::new(),
+                    });
+                    return Ok(());
+                }
             };
-            plan.expected_outputs = self.registry.inferred_outputs(&plan)?;
-            validate_plan(&plan, &self.registry, true)?;
+            let inferred_outputs = match self.registry.inferred_outputs(&plan) {
+                Ok(outputs) => outputs,
+                Err(safety_error) => {
+                    let error = OrchestratorError::Safety(safety_error);
+                    if replans < MAX_REPLANS && is_replannable(&error) {
+                        replans += 1;
+                        let _ = self.events.send(OrchestratorEvent::LogLine {
+                            task_id,
+                            line: format!("方案校验未通过（{error}），正在自动修正…"),
+                        });
+                        inject_replan_feedback(
+                            task_id,
+                            &mut context,
+                            error.to_string(),
+                            &completed_steps,
+                        )
+                        .await;
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
+            plan.expected_outputs = inferred_outputs;
+            // 校验失败也要先落库：否则 MissingInput 这类被拒的计划无从诊断
+            // （阶段0实测教训）。哈希随计划一起保存，审批绑定不受影响。
             let hash = plan_hash(&plan)
                 .map_err(|error| OrchestratorError::PlannerJson(error.to_string()))?;
             {
@@ -411,6 +455,45 @@ impl<P: Planner + 'static, B: ExecutionBackend + 'static, R: Reporter + 'static>
                 task.record.plan = Some(plan.clone());
                 task.record.plan_hash = Some(hash.clone());
                 task.record.updated_at = Utc::now();
+            }
+            if let Err(safety_error) = validate_plan(&plan, &self.registry, true) {
+                let error = OrchestratorError::Safety(safety_error);
+                if replans < MAX_REPLANS && is_replannable(&error) {
+                    replans += 1;
+                    let _ = self.events.send(OrchestratorEvent::LogLine {
+                        task_id,
+                        line: format!("方案校验未通过（{error}），正在自动修正…"),
+                    });
+                    inject_replan_feedback(
+                        task_id,
+                        &mut context,
+                        error.to_string(),
+                        &completed_steps,
+                    )
+                    .await;
+                    continue;
+                }
+                return Err(error);
+            }
+            if let Some(unavailable) = unavailable_step_runtime(&plan, &context) {
+                let error = OrchestratorError::Worker(WorkerError::NotConfigured(unavailable));
+                if replans < MAX_REPLANS {
+                    replans += 1;
+                    let available = context
+                        .get("available_runtimes")
+                        .cloned()
+                        .unwrap_or(Value::Null);
+                    let feedback = format!(
+                        "步骤使用了本机未配置的运行时 {unavailable:?}；当前仅可用 available_runtimes={available}，请改用可用运行时及其兼容工具与参数。"
+                    );
+                    let _ = self.events.send(OrchestratorEvent::LogLine {
+                        task_id,
+                        line: format!("方案选用了未安装的运行时（{unavailable:?}），正在自动切换…"),
+                    });
+                    inject_replan_feedback(task_id, &mut context, feedback, &completed_steps).await;
+                    continue;
+                }
+                return Err(error);
             }
             if self.autonomy != AutonomyMode::ConfirmEveryStep
                 && needs_plan_confirmation(&plan, &self.registry, self.autonomy)
@@ -792,14 +875,40 @@ async fn inject_replan_feedback(
     }
 }
 
-/// 值得带着失败反馈重规划一次的错误。MAX_REPLANS=1 兜底，不会循环。
+/// 若上下文明确声明了本机 `available_runtimes`，检查计划中是否有步骤
+/// 选用了不可用的运行时（例如仅装 ArcMap 的机器被规划了 pro）。
+fn unavailable_step_runtime(plan: &TaskPlan, context: &Value) -> Option<RuntimeKind> {
+    let available = context.get("available_runtimes")?.as_array()?;
+    if available.is_empty() {
+        return None;
+    }
+    let allowed: HashSet<&str> = available.iter().filter_map(Value::as_str).collect();
+    for step in &plan.steps {
+        let name = match step.runtime {
+            RuntimeKind::Pro => "pro",
+            RuntimeKind::Arcmap => "arcmap",
+            RuntimeKind::Native => "native",
+            RuntimeKind::Legacy => "legacy",
+        };
+        if !allowed.contains(name) {
+            return Some(step.runtime);
+        }
+    }
+    None
+}
+
+/// 值得带着失败反馈重规划一次的错误。MAX_REPLANS 兜底，不会循环。
 fn is_replannable(error: &OrchestratorError) -> bool {
     match error {
-        // 写前执行失败：经典 replan 场景。
-        OrchestratorError::Worker(WorkerError::Execution {
-            write_started: false,
-            ..
-        }) => true,
+        // 写前执行失败或运行时未配置：经典 replan 场景。
+        OrchestratorError::Worker(
+            WorkerError::Execution {
+                write_started: false,
+                ..
+            }
+            | WorkerError::NotConfigured(_)
+            | WorkerError::Spawn(_),
+        ) => true,
         OrchestratorError::Backend(_) => true,
         // 模型输出损坏（截断/围栏/前后缀文本）：重试往往能修复。
         OrchestratorError::PlannerJson(_) => true,

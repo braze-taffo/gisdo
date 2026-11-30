@@ -46,22 +46,52 @@ fn registry_candidates() -> Vec<(RuntimeKind, PathBuf)> {
 
     let mut found = Vec::new();
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    // ArcGIS Pro（64 位）安装时写入 PythonExePath。
-    if let Ok(pro) = hklm.open_subkey("SOFTWARE\\ESRI\\ArcGISPro")
-        && let Ok(path) = pro.get_value::<String, _>("PythonExePath")
-    {
-        found.push((RuntimeKind::Pro, PathBuf::from(path)));
+    // ArcGIS Pro / GeoScene Pro（64 位）安装时写入 PythonExePath。
+    for subkey in [
+        "SOFTWARE\\ESRI\\ArcGISPro",
+        "SOFTWARE\\GeoScene\\GeoScenePro",
+    ] {
+        if let Ok(pro) = hklm.open_subkey(subkey)
+            && let Ok(path) = pro.get_value::<String, _>("PythonExePath")
+        {
+            found.push((RuntimeKind::Pro, PathBuf::from(path)));
+        }
     }
     // ArcGIS Desktop 10.x 是 32 位安装，注册表在 WOW6432Node 下；
-    // 各版本键名含版本号（Desktop10.3…Desktop10.8），逐个枚举。
+    // 标准 Python 路径位于 Python10.x\PythonDir，同时兼容 Desktop10.x\PythonExePath。
     if let Ok(esri) = hklm.open_subkey_with_flags("SOFTWARE\\ESRI", KEY_READ | KEY_WOW64_32KEY) {
-        let mut desktops: Vec<(u32, String)> = esri
+        let mut pythons: Vec<(String, String)> = esri
             .enum_keys()
             .flatten()
-            .filter_map(|name| {
-                let suffix = name.strip_prefix("Desktop")?;
-                suffix.parse::<u32>().ok().map(|version| (version, name))
-            })
+            .filter(|name| name.starts_with("Python10."))
+            .map(|name| (name.clone(), name))
+            .collect();
+        pythons.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, name) in pythons {
+            if let Ok(py_key) = esri.open_subkey(&name)
+                && let Ok(dir) = py_key.get_value::<String, _>("PythonDir")
+            {
+                let base = PathBuf::from(dir);
+                let version_suffix = name.strip_prefix("Python").unwrap_or("");
+                let direct = base.join("python.exe");
+                let arcgis_dir = base
+                    .join(format!("ArcGIS{version_suffix}"))
+                    .join("python.exe");
+                let arcgis_x64 = base
+                    .join(format!("ArcGISx64{version_suffix}"))
+                    .join("python.exe");
+                for candidate in [arcgis_x64, arcgis_dir, direct] {
+                    if candidate.is_file() {
+                        found.push((RuntimeKind::Arcmap, candidate));
+                    }
+                }
+            }
+        }
+        let mut desktops: Vec<(String, String)> = esri
+            .enum_keys()
+            .flatten()
+            .filter(|name| name.starts_with("Desktop10."))
+            .map(|name| (name.clone(), name))
             .collect();
         desktops.sort_by(|a, b| b.0.cmp(&a.0));
         for (_, name) in desktops {

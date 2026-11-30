@@ -28,7 +28,7 @@ public partial class CopilotDockPaneView : UserControl
         }
 
         await Browser.InitializeAsync();
-        Browser.Source = new Uri($"{ServiceHost.BaseUrl}/?token={ServiceHost.Token}");
+        Browser.Source = new Uri($"{ServiceHost.BaseUrl}/?token={ServiceHost.Token}&embed=pro");
         StatusText.Text = ServiceHost.BaseUrl;
         _ = SyncLayersQuietlyAsync();
     }
@@ -56,7 +56,7 @@ public partial class CopilotDockPaneView : UserControl
     private void OnReload(object sender, RoutedEventArgs e)
     {
         if (ServiceHost.Port != 0)
-            Browser.Source = new Uri($"{ServiceHost.BaseUrl}/?token={ServiceHost.Token}");
+            Browser.Source = new Uri($"{ServiceHost.BaseUrl}/?token={ServiceHost.Token}&embed=pro");
         else
             _ = NavigateOnceAsync();
     }

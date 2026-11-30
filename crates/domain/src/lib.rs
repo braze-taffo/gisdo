@@ -70,6 +70,9 @@ pub enum PlanOutcome {
         question: String,
         options: Vec<String>,
     },
+    Answer {
+        content: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -172,6 +175,8 @@ pub struct Project {
     pub project_dir: PathBuf,
     pub map_output_dir: PathBuf,
     pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -181,6 +186,8 @@ pub struct Conversation {
     pub title: String,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
+    #[serde(default)]
+    pub archived: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

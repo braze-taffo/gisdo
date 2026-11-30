@@ -39,25 +39,49 @@ export function selectConversationRunning(state: AppStore): boolean {
 
 export function selectActiveConversationPending(
   state: AppStore,
-): { taskId: string; plan: TaskPlan; hash: string } | undefined {
-  return Object.entries(state.pendingPlans)
-    .map(([taskId, pending]) => ({ taskId, ...pending }))
-    .find((pending) => state.taskConversations[pending.taskId] === state.activeConversationId);
+): PendingPlan | undefined {
+  for (const [taskId, pending] of Object.entries(state.pendingPlans)) {
+    if (state.taskConversations[taskId] === state.activeConversationId) {
+      return pending;
+    }
+  }
+  return undefined;
 }
 
 export function selectActiveConversationQuestion(
   state: AppStore,
-): { taskId: string; question: string; options: string[] } | undefined {
-  return Object.entries(state.pendingQuestions)
-    .map(([taskId, pending]) => ({ taskId, ...pending }))
-    .find((pending) => state.taskConversations[pending.taskId] === state.activeConversationId);
+): PendingQuestion | undefined {
+  for (const [taskId, pending] of Object.entries(state.pendingQuestions)) {
+    if (state.taskConversations[taskId] === state.activeConversationId) {
+      return pending;
+    }
+  }
+  return undefined;
+}
+
+/** 返回当前会话中正在运行的任务 ID（优先）或最近绑定的活跃任务 ID。 */
+export function selectActiveConversationTaskId(state: AppStore): string | undefined {
+  const entries = Object.entries(state.taskConversations).filter(
+    ([, conversationId]) => conversationId === state.activeConversationId,
+  );
+  const running = entries.find(([taskId]) => {
+    const status = state.tasks[taskId]?.status;
+    return Boolean(status && RUNNING_STATUSES.has(status));
+  });
+  if (running) return running[0];
+  if (state.activeTaskId && state.taskConversations[state.activeTaskId] === state.activeConversationId) {
+    return state.activeTaskId;
+  }
+  return entries[entries.length - 1]?.[0];
 }
 
 interface PendingPlan {
+  taskId: string;
   plan: TaskPlan;
   hash: string;
 }
 interface PendingQuestion {
+  taskId: string;
   question: string;
   options: string[];
 }
@@ -78,6 +102,8 @@ interface AppStore {
   pendingPlans: Record<string, PendingPlan>;
   pendingQuestions: Record<string, PendingQuestion>;
   currentPlan?: TaskPlan;
+  /** 按任务记录的实时进度日志（数据扫描、文档读取、规划重试等）。 */
+  taskLogs: Record<string, string[]>;
   /** 步骤状态以 `${taskId}:${stepId}` 为键——LLM 生成的 step_1 跨任务必然撞名。 */
   stepStates: Record<string, { status: "pending" | "running" | "completed"; message?: string }>;
   /** 会话最后一次流式收尾时间：DB 快照只有比它新才允许应用（审查 M14）。 */
@@ -87,6 +113,10 @@ interface AppStore {
   setConversations: (items: Conversation[]) => void;
   setActiveProject: (id?: string) => void;
   setActiveConversation: (id?: string) => void;
+  /** 首条消息自动建会话时绑定到视图，但保留当前乐观写入的消息列表。 */
+  attachConversation: (conversation: Conversation) => void;
+  removeProject: (id: string) => void;
+  removeConversation: (id: string) => void;
   addMessage: (message: Omit<UiMessage, "id">) => string;
   setMessages: (messages: UiMessage[]) => void;
   /** 流式 token 是否属于当前会话；不属于时丢弃（切走会话后不再串台）。 */
@@ -98,8 +128,9 @@ interface AppStore {
   setTask: (task: TaskRecord) => void;
   setTaskStatus: (taskId: string, status: TaskRecord["status"]) => void;
   bindTask: (taskId: string, conversationId: string | undefined) => void;
-  setPendingPlan: (taskId: string, pending?: PendingPlan) => void;
-  setPendingQuestion: (taskId: string, pending?: PendingQuestion) => void;
+  appendTaskLog: (taskId: string, line: string) => void;
+  setPendingPlan: (taskId: string, pending?: Omit<PendingPlan, "taskId">) => void;
+  setPendingQuestion: (taskId: string, pending?: Omit<PendingQuestion, "taskId">) => void;
   clearPending: (taskId: string) => void;
   setStepState: (taskId: string, stepId: string, status: "pending" | "running" | "completed", message?: string) => void;
   setWorkerState: (runtime: string, status: WorkerState) => void;
@@ -108,19 +139,60 @@ interface AppStore {
 
 export const useAppStore = create<AppStore>((set, get) => ({
   projects: [], conversations: [], tasks: {}, messages: [], stepStates: {}, taskConversations: {},
-  pendingPlans: {}, pendingQuestions: {}, lastStreamEndedAt: {},
+  pendingPlans: {}, pendingQuestions: {}, taskLogs: {}, lastStreamEndedAt: {},
   workerStates: { pro: "stopped", arcmap: "stopped" },
-  setBootstrap: (boot) => set({ boot, settings: boot.settings, projects: boot.projects, activeProjectId: boot.projects[0]?.id,
-    ...(!("__TAURI_INTERNALS__" in window) ? { workerStates: { pro: "ready", arcmap: "ready" } as Record<string, WorkerState> } : {}) }),
+  setBootstrap: (boot) => set((state) => {
+    const keepProject = state.activeProjectId && boot.projects.some((p) => p.id === state.activeProjectId);
+    const defaultProject = boot.projects.find((p) => !p.archived) ?? boot.projects[0];
+    return {
+      boot,
+      settings: boot.settings,
+      projects: boot.projects,
+      activeProjectId: keepProject ? state.activeProjectId : defaultProject?.id,
+      workerStates:
+        boot.worker_statuses && Object.keys(boot.worker_statuses).length > 0
+          ? { ...boot.worker_statuses }
+          : state.workerStates,
+    };
+  }),
   // 用户停在旧会话时，任何一次列表 refetch 都不许把 TA 踢回最新会话（审查 H3-1）。
-  setConversations: (conversations) => set((state) => ({
-    conversations,
-    activeConversationId:
-      state.activeConversationId && conversations.some((item) => item.id === state.activeConversationId)
-        ? state.activeConversationId
-        : conversations[0]?.id,
-  })),
+  setConversations: (conversations) => set((state) => {
+    const keep =
+      state.activeConversationId &&
+      conversations.some((item) => item.id === state.activeConversationId);
+    const fallback = conversations.find((item) => !item.archived) ?? conversations[0];
+    return {
+      conversations,
+      activeConversationId: keep ? state.activeConversationId : fallback?.id,
+    };
+  }),
   setActiveProject: (activeProjectId) => set({ activeProjectId, activeConversationId: undefined, conversations: [], messages: [] }),
+  attachConversation: (conversation) => set((state) => ({
+    activeConversationId: conversation.id,
+    conversations: [conversation, ...state.conversations.filter((item) => item.id !== conversation.id)],
+  })),
+  removeProject: (id) => set((state) => {
+    const projects = state.projects.filter((project) => project.id !== id);
+    if (state.activeProjectId !== id) return { projects };
+    const nextProject = projects.find((project) => !project.archived) ?? projects[0];
+    return {
+      projects,
+      activeProjectId: nextProject?.id,
+      activeConversationId: undefined,
+      conversations: [],
+      messages: [],
+    };
+  }),
+  removeConversation: (id) => set((state) => {
+    const conversations = state.conversations.filter((item) => item.id !== id);
+    if (state.activeConversationId !== id) return { conversations };
+    const nextConversation = conversations.find((item) => !item.archived) ?? conversations[0];
+    return {
+      conversations,
+      activeConversationId: nextConversation?.id,
+      messages: [],
+    };
+  }),
   setActiveConversation: (activeConversationId) => {
     set({ activeConversationId, messages: [] });
     // 切回会话：把该会话任务在切走期间积累的 token/最终文本一次性落地。
@@ -207,16 +279,26 @@ export const useAppStore = create<AppStore>((set, get) => ({
     const task = (state.tasks[taskId] ?? { id: taskId, goal: "", created_at: "", updated_at: "" }) as TaskRecord;
     return { tasks: { ...state.tasks, [taskId]: { ...task, status } }, activeTaskId: state.activeTaskId ?? taskId };
   }),
-  bindTask: (taskId, conversationId) => set((state) => ({ taskConversations: { ...state.taskConversations, [taskId]: conversationId }, activeTaskId: taskId })),
+  bindTask: (taskId, conversationId) => set((state) => ({
+    taskConversations: { ...state.taskConversations, [taskId]: conversationId },
+    activeTaskId: taskId,
+  })),
+  appendTaskLog: (taskId, line) => set((state) => {
+    const trimmed = line.trim();
+    if (!trimmed) return {};
+    const existing = state.taskLogs[taskId] ?? [];
+    const next = [...existing, trimmed].slice(-30);
+    return { taskLogs: { ...state.taskLogs, [taskId]: next } };
+  }),
   setPendingPlan: (taskId, pending) => set((state) => {
     const pendingPlans = { ...state.pendingPlans };
-    if (pending) pendingPlans[taskId] = pending;
+    if (pending) pendingPlans[taskId] = { taskId, ...pending };
     else delete pendingPlans[taskId];
     return { pendingPlans, currentPlan: pending?.plan ?? state.currentPlan };
   }),
   setPendingQuestion: (taskId, pending) => set((state) => {
     const pendingQuestions = { ...state.pendingQuestions };
-    if (pending) pendingQuestions[taskId] = pending;
+    if (pending) pendingQuestions[taskId] = { taskId, ...pending };
     else delete pendingQuestions[taskId];
     return { pendingQuestions };
   }),

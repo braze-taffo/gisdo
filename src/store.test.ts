@@ -1,5 +1,9 @@
 import { beforeEach, describe, expect, it } from "vitest";
-import { selectConversationRunning, useAppStore } from "./store";
+import {
+  selectActiveConversationPending,
+  selectConversationRunning,
+  useAppStore,
+} from "./store";
 
 describe("assistant streaming is conversation-scoped", () => {
   beforeEach(() => {
@@ -107,5 +111,60 @@ describe("assistant streaming is conversation-scoped", () => {
     useAppStore.getState().bindTask("task-1", "conversation-a");
     useAppStore.getState().finishAssistant("task-1", "");
     expect(useAppStore.getState().messages).toHaveLength(0);
+  });
+
+  it("attachConversation keeps optimistic message and enables pending plan on first message", () => {
+    useAppStore.setState({ activeConversationId: undefined, conversations: [], messages: [] });
+    useAppStore.getState().addMessage({ role: "user", content: "裁剪建筑" });
+    useAppStore.getState().attachConversation({
+      id: "conv-new",
+      project_id: "proj-1",
+      title: "裁剪建筑",
+      created_at: "1",
+      updated_at: "1",
+    });
+    useAppStore.getState().bindTask("task-new", "conv-new");
+    useAppStore.getState().setTaskStatus("task-new", "awaiting_approval");
+    const plan = { plan: { version: 1, id: "p1", goal: "g", steps: [], expected_outputs: [] }, hash: "h1" } as never;
+    useAppStore.getState().setPendingPlan("task-new", plan);
+    const state = useAppStore.getState();
+    expect(state.messages).toHaveLength(1);
+    expect(state.activeConversationId).toBe("conv-new");
+    expect(selectConversationRunning(state)).toBe(true);
+    // 选择器必须返回稳定引用，避免 Zustand v5 + React 19 触发 #185 无限重渲染。
+    expect(selectActiveConversationPending(state)).toBe(selectActiveConversationPending(state));
+    expect(selectActiveConversationPending(state)?.taskId).toBe("task-new");
+  });
+
+  it("appendTaskLog records live progress lines per task", () => {
+    useAppStore.getState().appendTaskLog("task-1", "正在检查 2 个数据位置…");
+    useAppStore.getState().appendTaskLog("task-1", "已识别 4 个可用数据集");
+    expect(useAppStore.getState().taskLogs["task-1"]).toEqual([
+      "正在检查 2 个数据位置…",
+      "已识别 4 个可用数据集",
+    ]);
+  });
+
+  it("removeProject and removeConversation fall back to active non-archived items", () => {
+    useAppStore.setState({
+      projects: [
+        { id: "p1", name: "一", project_dir: "", map_output_dir: "", created_at: "1", archived: false },
+        { id: "p2", name: "二", project_dir: "", map_output_dir: "", created_at: "2", archived: true },
+        { id: "p3", name: "三", project_dir: "", map_output_dir: "", created_at: "3", archived: false },
+      ],
+      activeProjectId: "p1",
+      conversations: [
+        { id: "c1", project_id: "p1", title: "会话1", created_at: "1", updated_at: "1", archived: false },
+        { id: "c2", project_id: "p1", title: "会话2", created_at: "2", updated_at: "2", archived: false },
+      ],
+      activeConversationId: "c1",
+      messages: [{ id: "m1", role: "user", content: "hi" }],
+    });
+    useAppStore.getState().removeConversation("c1");
+    expect(useAppStore.getState().activeConversationId).toBe("c2");
+    expect(useAppStore.getState().messages).toHaveLength(0);
+
+    useAppStore.getState().removeProject("p1");
+    expect(useAppStore.getState().activeProjectId).toBe("p3");
   });
 });

@@ -6,6 +6,7 @@
 //! `save_settings`/`dispatch` 是关联函数（接 `&Arc<Backend>`），因为
 //! 重建编排器的事件桥需要克隆 Arc 供后台任务长期持有。
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -14,7 +15,7 @@ use gisdo_domain::{
     Conversation, ExecutionEngine, Message, Project, RuntimeConfig, RuntimeKind, Settings,
     TaskRecord,
 };
-use gisdo_llm::LlmClient;
+use gisdo_llm::{LlmClient, LlmConfig};
 use gisdo_orchestrator::OrchestratorError;
 use gisdo_storage::CredentialStore;
 use serde::de::DeserializeOwned;
@@ -33,6 +34,7 @@ pub struct BootstrapPayload {
     tool_count: usize,
     stable_prefix_hash: String,
     data_model: &'static str,
+    worker_statuses: HashMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -45,13 +47,80 @@ pub struct SaveSettingsInput {
 impl Backend {
     pub async fn bootstrap(&self) -> Result<BootstrapPayload, String> {
         let database = self.database.lock().await;
+        let worker_statuses = self
+            .workers
+            .current_statuses()
+            .into_iter()
+            .map(|(runtime, status)| {
+                let runtime_key = serde_json::to_value(runtime)
+                    .ok()
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .unwrap_or_else(|| format!("{runtime:?}").to_lowercase());
+                let status_name = serde_json::to_value(&status)
+                    .ok()
+                    .and_then(|value| {
+                        value
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned)
+                    })
+                    .unwrap_or_else(|| "stopped".into());
+                (runtime_key, status_name)
+            })
+            .collect();
         Ok(BootstrapPayload {
             settings: database.load_settings().map_err(command_error)?,
             projects: database.list_projects().map_err(command_error)?,
             tool_count: self.registry.len(),
             stable_prefix_hash: LlmClient::stable_prefix_hash(),
             data_model: "sqlite_independent_from_legacy_json",
+            worker_statuses,
         })
+    }
+
+    pub async fn test_llm_connection(
+        &self,
+        settings: Option<Settings>,
+        api_key: Option<String>,
+    ) -> Result<Value, String> {
+        let settings = match settings {
+            Some(value) => value,
+            None => self
+                .database
+                .lock()
+                .await
+                .load_settings()
+                .map_err(command_error)?,
+        };
+        let key = match api_key.filter(|k| !k.trim().is_empty()) {
+            Some(explicit) => explicit,
+            None => {
+                let reference = settings
+                    .ai_credential_ref
+                    .as_deref()
+                    .unwrap_or("llm-api-key");
+                gisdo_storage::WindowsCredentialStore
+                    .get(reference)
+                    .map_err(command_error)?
+                    .ok_or_else(|| {
+                        "未填写 API Key，且 Windows 凭据中未找到已保存的 Key".to_owned()
+                    })?
+            }
+        };
+        let client = LlmClient::new(LlmConfig {
+            base_url: settings.ai_base_url.clone(),
+            api_key: key,
+            model: settings.ai_model.clone(),
+            timeout_seconds: settings.ai_timeout_seconds.clamp(15, 60),
+            thinking_level: "disabled".into(),
+        })
+        .map_err(command_error)?;
+        let elapsed_ms = client.test_connection().await.map_err(command_error)?;
+        Ok(json!({
+            "ok": true,
+            "elapsed_ms": elapsed_ms,
+            "model": settings.ai_model,
+        }))
     }
 
     pub async fn get_settings(&self) -> Result<Settings, String> {
@@ -128,6 +197,7 @@ impl Backend {
             project_dir,
             map_output_dir,
             created_at: Utc::now(),
+            archived: false,
         };
         self.database
             .lock()
@@ -144,6 +214,39 @@ impl Backend {
             .upsert_project(&project)
             .map_err(command_error)?;
         Ok(project)
+    }
+
+    pub async fn archive_project(
+        &self,
+        project_id: Uuid,
+        archived: bool,
+    ) -> Result<Project, String> {
+        let database = self.database.lock().await;
+        if !database
+            .set_project_archived(project_id, archived)
+            .map_err(command_error)?
+        {
+            return Err("项目不存在".to_owned());
+        }
+        database
+            .list_projects()
+            .map_err(command_error)?
+            .into_iter()
+            .find(|item| item.id == project_id)
+            .ok_or_else(|| "项目不存在".to_owned())
+    }
+
+    pub async fn delete_project(&self, project_id: Uuid) -> Result<(), String> {
+        let deleted = self
+            .database
+            .lock()
+            .await
+            .delete_project(project_id)
+            .map_err(command_error)?;
+        if !deleted {
+            return Err("项目不存在".to_owned());
+        }
+        Ok(())
     }
 
     pub async fn list_conversations(&self, project_id: Uuid) -> Result<Vec<Conversation>, String> {
@@ -174,6 +277,7 @@ impl Backend {
             title: clean_title(title.as_deref().unwrap_or("新对话"), 40),
             created_at: now,
             updated_at: now,
+            archived: false,
         };
         self.database
             .lock()
@@ -204,6 +308,40 @@ impl Backend {
         Ok(conversation)
     }
 
+    pub async fn archive_conversation(
+        &self,
+        project_id: Uuid,
+        conversation_id: Uuid,
+        archived: bool,
+    ) -> Result<Conversation, String> {
+        let database = self.database.lock().await;
+        if !database
+            .set_conversation_archived(conversation_id, archived)
+            .map_err(command_error)?
+        {
+            return Err("会话不存在".to_owned());
+        }
+        database
+            .list_conversations(project_id)
+            .map_err(command_error)?
+            .into_iter()
+            .find(|item| item.id == conversation_id)
+            .ok_or_else(|| "会话不存在".to_owned())
+    }
+
+    pub async fn delete_conversation(&self, conversation_id: Uuid) -> Result<(), String> {
+        let deleted = self
+            .database
+            .lock()
+            .await
+            .delete_conversation(conversation_id)
+            .map_err(command_error)?;
+        if !deleted {
+            return Err("会话不存在".to_owned());
+        }
+        Ok(())
+    }
+
     pub async fn start_task(
         &self,
         conversation_id: Option<Uuid>,
@@ -219,6 +357,42 @@ impl Backend {
         let mut context = context.unwrap_or_else(|| serde_json::json!({"goal":goal}));
         let database = self.database.lock().await;
         if let Some(conversation_id) = conversation_id {
+            // 注入最近 16 条历史消息，支持多轮追问（如“把刚才裁剪的结果建 500 米缓冲区”）。
+            let existing = database
+                .list_messages(conversation_id)
+                .map_err(command_error)?;
+            if !existing.is_empty() {
+                let start = existing.len().saturating_sub(16);
+                let history: Vec<Value> = existing[start..]
+                    .iter()
+                    .map(|msg| {
+                        let snippet: String = msg.content.chars().take(600).collect();
+                        json!({
+                            "role": msg.role,
+                            "content": snippet,
+                        })
+                    })
+                    .collect();
+                context["conversation_history"] = Value::Array(history);
+            }
+            // 从持久化数据库读取当前会话最近 10 个任务及其产物路径，跨重启与长会话均有效。
+            let persisted_tasks = database
+                .list_conversation_tasks(conversation_id, 10)
+                .unwrap_or_default();
+            let summaries: Vec<Value> = persisted_tasks
+                .into_iter()
+                .filter_map(|task| {
+                    let plan = task.plan?;
+                    Some(json!({
+                        "goal": task.goal,
+                        "status": task.status,
+                        "outputs": plan.expected_outputs.iter().map(|p| p.display().to_string()).collect::<Vec<_>>(),
+                    }))
+                })
+                .collect();
+            if !summaries.is_empty() {
+                context["recent_tasks"] = Value::Array(summaries);
+            }
             database
                 .append_message(&Message {
                     id: Uuid::new_v4(),
@@ -247,6 +421,22 @@ impl Backend {
         // planner 把整个 context 序列化进 user message，注入即生效。
         if let Some(inventory) = self.pro_context.read().await.clone() {
             context["pro_inventory"] = inventory;
+        }
+        // 告知规划器本机实际可用的运行时，避免在仅装 ArcMap 的机器上规划出 "pro" 步骤。
+        let statuses = self.workers.current_statuses();
+        let mut available_runtimes: Vec<&'static str> = Vec::new();
+        for (kind, name) in [(RuntimeKind::Pro, "pro"), (RuntimeKind::Arcmap, "arcmap")] {
+            if let Some(status) = statuses.get(&kind)
+                && !matches!(status, gisdo_worker_client::WorkerStatus::Failed { .. })
+            {
+                available_runtimes.push(name);
+            }
+        }
+        let preferred_runtime = available_runtimes.first().copied();
+        available_runtimes.push("native");
+        context["available_runtimes"] = json!(available_runtimes);
+        if let Some(preferred) = preferred_runtime {
+            context["preferred_runtime"] = json!(preferred);
         }
         let task_id = orchestrator
             .start_task(conversation_id, goal, context)
@@ -354,12 +544,11 @@ impl Backend {
             database.save_settings(&settings).map_err(command_error)?;
         }
         self.workers.set_engine(engine);
-        Ok(self
-            .database
+        self.database
             .lock()
             .await
             .load_settings()
-            .map_err(command_error)?)
+            .map_err(command_error)
     }
 
     /// Pro 插件同步现场数据：覆盖式存储最近一次的图层/选择集清单。
@@ -395,6 +584,18 @@ impl Backend {
                 let args: UpdateProjectArgs = parse_args(cmd, args)?;
                 to_value(backend.update_project(args.project).await?)
             }
+            "archive_project" => {
+                let args: ArchiveProjectArgs = parse_args(cmd, args)?;
+                to_value(
+                    backend
+                        .archive_project(args.project_id, args.archived)
+                        .await?,
+                )
+            }
+            "delete_project" => {
+                let args: ProjectIdArgs = parse_args(cmd, args)?;
+                to_value(backend.delete_project(args.project_id).await?)
+            }
             "list_conversations" => {
                 let args: ProjectIdArgs = parse_args(cmd, args)?;
                 to_value(backend.list_conversations(args.project_id).await?)
@@ -418,6 +619,18 @@ impl Backend {
                         .rename_conversation(args.project_id, args.conversation_id, args.title)
                         .await?,
                 )
+            }
+            "archive_conversation" => {
+                let args: ArchiveConversationArgs = parse_args(cmd, args)?;
+                to_value(
+                    backend
+                        .archive_conversation(args.project_id, args.conversation_id, args.archived)
+                        .await?,
+                )
+            }
+            "delete_conversation" => {
+                let args: ConversationIdArgs = parse_args(cmd, args)?;
+                to_value(backend.delete_conversation(args.conversation_id).await?)
             }
             "start_task" => {
                 let args: StartTaskArgs = parse_args(cmd, args)?;
@@ -463,6 +676,12 @@ impl Backend {
                 to_value(json!({"stored": true}))
             }
             "get_pro_context" => to_value(backend.pro_context().await),
+            "test_llm_connection" => {
+                let args: TestLlmArgs = parse_args(cmd, args)?;
+                backend
+                    .test_llm_connection(args.settings, args.api_key)
+                    .await
+            }
             _ => Err(format!("未知命令：{cmd}")),
         }
     }
@@ -563,6 +782,21 @@ struct RenameConversationArgs {
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct ArchiveProjectArgs {
+    project_id: Uuid,
+    archived: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArchiveConversationArgs {
+    project_id: Uuid,
+    conversation_id: Uuid,
+    archived: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct StartTaskArgs {
     #[serde(default)]
     conversation_id: Option<Uuid>,
@@ -607,4 +841,13 @@ struct SetEngineArgs {
 #[derive(Debug, Deserialize)]
 struct ProContextArgs {
     inventory: Value,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct TestLlmArgs {
+    #[serde(default)]
+    settings: Option<Settings>,
+    #[serde(default)]
+    api_key: Option<String>,
 }

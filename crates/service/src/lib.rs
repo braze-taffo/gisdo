@@ -180,26 +180,44 @@ impl Backend {
 }
 
 /// 由设置推导 Worker 配置（Pro/ArcMap 解释器 + 超时）。
+///
+/// 若设置中的路径不存在（例如软件已卸载或路径失效），跳过该无效路径并回退到
+/// 本机发现候选，避免注册必然触发 `os error 2` 的幽灵 Worker。
 pub fn worker_configs(settings: &Settings, app_root: &Path) -> Vec<WorkerConfig> {
     let request_timeout = Duration::from_secs(settings.worker_timeout_seconds.clamp(60, 86_400));
+    let discovered = runtimes::candidate_paths(&settings.modern_python, &settings.arcmap_python);
     let mut configs = Vec::new();
-    if !settings.modern_python.is_empty() {
-        let mut config = configured_worker(
+    for (kind, configured) in [
+        (
             gisdo_domain::RuntimeKind::Pro,
-            Path::new(&settings.modern_python),
-            app_root,
-        );
-        config.request_timeout = request_timeout;
-        configs.push(config);
-    }
-    if !settings.arcmap_python.is_empty() {
-        let mut config = configured_worker(
+            settings.modern_python.as_str(),
+        ),
+        (
             gisdo_domain::RuntimeKind::Arcmap,
-            Path::new(&settings.arcmap_python),
-            app_root,
-        );
-        config.request_timeout = request_timeout;
-        configs.push(config);
+            settings.arcmap_python.as_str(),
+        ),
+    ] {
+        let configured_path = Path::new(configured.trim());
+        let resolved = if !configured.trim().is_empty() && configured_path.is_file() {
+            Some(configured_path.to_path_buf())
+        } else {
+            if !configured.trim().is_empty() {
+                tracing::warn!(
+                    ?kind,
+                    path = configured,
+                    "已配置的 Python 路径不存在，尝试使用本机自动发现结果"
+                );
+            }
+            discovered
+                .iter()
+                .find(|(candidate_kind, _)| *candidate_kind == kind)
+                .map(|(_, path)| path.clone())
+        };
+        if let Some(python_path) = resolved {
+            let mut config = configured_worker(kind, &python_path, app_root);
+            config.request_timeout = request_timeout;
+            configs.push(config);
+        }
     }
     configs
 }

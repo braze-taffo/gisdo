@@ -162,6 +162,7 @@ struct WorkerProcess {
     input: BufWriter<ChildStdin>,
     output: Lines<BufReader<ChildStdout>>,
     tasks_completed: u32,
+    last_task_id: Option<Uuid>,
     pid: u32,
     severe_error: bool,
     request_timeout: Duration,
@@ -207,6 +208,7 @@ impl WorkerProcess {
             input: BufWriter::new(input),
             output: BufReader::new(output).lines(),
             tasks_completed: 0,
+            last_task_id: None,
             pid,
             severe_error: false,
             request_timeout: config.request_timeout,
@@ -296,7 +298,10 @@ impl WorkerProcess {
                     request_id: id,
                     results,
                 } if id == request_id => {
-                    self.tasks_completed += 1;
+                    if self.last_task_id != Some(task_id) {
+                        self.tasks_completed += 1;
+                        self.last_task_id = Some(task_id);
+                    }
                     return Ok(results);
                 }
                 WorkerEvent::Error {
@@ -385,10 +390,18 @@ impl WorkerProcess {
             .unwrap_or(0)
     }
 
-    fn should_recycle(&self) -> Option<String> {
+    fn should_recycle_immediately(&self) -> Option<String> {
         if self.severe_error {
             Some("严重 ArcPy 异常".into())
-        } else if self.tasks_completed >= MAX_TASKS_PER_WORKER {
+        } else {
+            None
+        }
+    }
+
+    /// 跨任务边界才检查任务数/内存阈值：避免同一个多波次 DAG 在波次之间被回收，
+    /// 丢失 MakeFeatureLayer 等跨波次内存图层。
+    fn should_recycle_between_tasks(&self) -> Option<String> {
+        if self.tasks_completed >= MAX_TASKS_PER_WORKER {
             Some(format!("已完成 {} 个任务", self.tasks_completed))
         } else if self.memory_bytes() > MAX_WORKER_MEMORY_BYTES {
             Some("内存超过 1.5 GB".into())
@@ -451,6 +464,7 @@ struct Slot {
 pub struct WorkerSupervisor {
     slots: Arc<parking_lot::RwLock<HashMap<RuntimeKind, Arc<Mutex<Slot>>>>>,
     active_pids: Arc<parking_lot::RwLock<HashMap<RuntimeKind, u32>>>,
+    current_statuses: Arc<parking_lot::RwLock<HashMap<RuntimeKind, WorkerStatus>>>,
     engine: Arc<parking_lot::RwLock<ExecutionEngine>>,
     events: broadcast::Sender<WorkerEvent>,
     statuses: broadcast::Sender<(RuntimeKind, WorkerStatus)>,
@@ -458,7 +472,7 @@ pub struct WorkerSupervisor {
 
 impl WorkerSupervisor {
     pub fn new(configs: impl IntoIterator<Item = WorkerConfig>) -> Self {
-        let slots = configs
+        let slots: HashMap<_, _> = configs
             .into_iter()
             .map(|config| {
                 (
@@ -470,15 +484,31 @@ impl WorkerSupervisor {
                 )
             })
             .collect();
+        let initial_statuses = slots
+            .keys()
+            .map(|runtime| (*runtime, WorkerStatus::Stopped))
+            .collect();
         let (events, _) = broadcast::channel(256);
         let (statuses, _) = broadcast::channel(64);
         Self {
             slots: Arc::new(parking_lot::RwLock::new(slots)),
             active_pids: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            current_statuses: Arc::new(parking_lot::RwLock::new(initial_statuses)),
             engine: Arc::new(parking_lot::RwLock::new(ExecutionEngine::Worker)),
             events,
             statuses,
         }
+    }
+
+    pub fn current_statuses(&self) -> HashMap<RuntimeKind, WorkerStatus> {
+        self.current_statuses.read().clone()
+    }
+
+    fn emit_status(&self, runtime: RuntimeKind, status: WorkerStatus) {
+        self.current_statuses
+            .write()
+            .insert(runtime, status.clone());
+        let _ = self.statuses.send((runtime, status));
     }
 
     pub fn set_engine(&self, engine: ExecutionEngine) {
@@ -487,7 +517,7 @@ impl WorkerSupervisor {
 
     pub async fn reconfigure(&self, configs: impl IntoIterator<Item = WorkerConfig>) {
         self.shutdown().await;
-        let slots = configs
+        let slots: HashMap<_, _> = configs
             .into_iter()
             .map(|config| {
                 (
@@ -499,6 +529,12 @@ impl WorkerSupervisor {
                 )
             })
             .collect();
+        let mut status_map = self.current_statuses.write();
+        status_map.clear();
+        for runtime in slots.keys() {
+            status_map.insert(*runtime, WorkerStatus::Stopped);
+        }
+        drop(status_map);
         *self.slots.write() = slots;
     }
 
@@ -515,6 +551,7 @@ impl WorkerSupervisor {
             .into_iter()
             .map(|slot| {
                 let statuses = self.statuses.clone();
+                let current_statuses = self.current_statuses.clone();
                 tokio::spawn(async move {
                     let mut slot = slot.lock().await;
                     // 已有健康进程时绝不重启：WorkerProcess drop 会触发
@@ -523,26 +560,24 @@ impl WorkerSupervisor {
                         return;
                     }
                     let runtime = slot.config.runtime;
-                    let _ = statuses.send((runtime, WorkerStatus::Starting));
+                    let report = |status: WorkerStatus| {
+                        current_statuses.write().insert(runtime, status.clone());
+                        let _ = statuses.send((runtime, status));
+                    };
+                    report(WorkerStatus::Starting);
                     match WorkerProcess::start(slot.config.clone()).await {
                         Ok(process) => {
                             let pid = process.pid;
                             slot.process = Some(process);
-                            let _ = statuses.send((
-                                runtime,
-                                WorkerStatus::Ready {
-                                    pid,
-                                    tasks_completed: 0,
-                                },
-                            ));
+                            report(WorkerStatus::Ready {
+                                pid,
+                                tasks_completed: 0,
+                            });
                         }
                         Err(error) => {
-                            let _ = statuses.send((
-                                runtime,
-                                WorkerStatus::Failed {
-                                    message: error.to_string(),
-                                },
-                            ));
+                            report(WorkerStatus::Failed {
+                                message: error.to_string(),
+                            });
                         }
                     }
                 })
@@ -573,8 +608,18 @@ impl WorkerSupervisor {
                 .await;
         }
         let mut slot = slot.lock().await;
+        if let Some(existing) = slot.process.as_ref()
+            && existing.last_task_id != Some(task_id)
+            && let Some(reason) = existing.should_recycle_between_tasks()
+        {
+            self.emit_status(runtime, WorkerStatus::Recycling { reason });
+            if let Some(process) = slot.process.take() {
+                process.shutdown().await;
+            }
+            self.emit_status(runtime, WorkerStatus::Stopped);
+        }
         if slot.process.is_none() {
-            let _ = self.statuses.send((runtime, WorkerStatus::Starting));
+            self.emit_status(runtime, WorkerStatus::Starting);
             match WorkerProcess::start(slot.config.clone()).await {
                 Ok(process) => slot.process = Some(process),
                 Err(error) if error.may_fallback_legacy() => {
@@ -584,41 +629,56 @@ impl WorkerSupervisor {
                         .execute_oneshot(config, task_id, plan_hash, steps)
                         .await;
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    self.emit_status(
+                        runtime,
+                        WorkerStatus::Failed {
+                            message: error.to_string(),
+                        },
+                    );
+                    return Err(error);
+                }
             }
         }
         let process = slot.process.as_mut().expect("started");
         self.active_pids.write().insert(runtime, process.pid);
-        let _ = self.statuses.send((
+        self.emit_status(
             runtime,
             WorkerStatus::Busy {
                 pid: process.pid,
                 task_id,
             },
-        ));
+        );
         let result = process
             .execute(task_id, plan_hash, steps, &self.events)
             .await;
         self.active_pids.write().remove(&runtime);
-        let failed = result.is_err();
+        let fatal_error = matches!(
+            &result,
+            Err(WorkerError::Execution { severe: true, .. })
+                | Err(WorkerError::Exited)
+                | Err(WorkerError::Cancelled)
+                | Err(WorkerError::Protocol(_))
+                | Err(WorkerError::Spawn(_))
+                | Err(WorkerError::HandshakeTimeout)
+        );
         if let Some(reason) = process
-            .should_recycle()
-            .or_else(|| failed.then(|| "Worker 执行或协议失败".to_owned()))
+            .should_recycle_immediately()
+            .or_else(|| fatal_error.then(|| "Worker 发生严重或传输层错误".to_owned()))
         {
-            let _ = self
-                .statuses
-                .send((runtime, WorkerStatus::Recycling { reason }));
+            self.emit_status(runtime, WorkerStatus::Recycling { reason });
             if let Some(process) = slot.process.take() {
                 process.shutdown().await;
             }
+            self.emit_status(runtime, WorkerStatus::Stopped);
         } else {
-            let _ = self.statuses.send((
+            self.emit_status(
                 runtime,
                 WorkerStatus::Ready {
                     pid: process.pid,
                     tasks_completed: process.tasks_completed,
                 },
-            ));
+            );
         }
         result
     }
@@ -637,36 +697,56 @@ impl WorkerSupervisor {
             .cloned()
             .ok_or(WorkerError::NotConfigured(runtime))?;
         let mut slot = slot.lock().await;
+        if let Some(existing) = slot.process.as_ref()
+            && existing.last_task_id != Some(task_id)
+            && let Some(reason) = existing.should_recycle_between_tasks()
+        {
+            self.emit_status(runtime, WorkerStatus::Recycling { reason });
+            if let Some(process) = slot.process.take() {
+                process.shutdown().await;
+            }
+            self.emit_status(runtime, WorkerStatus::Stopped);
+        }
         if slot.process.is_none() {
-            let _ = self.statuses.send((runtime, WorkerStatus::Starting));
-            slot.process = Some(WorkerProcess::start(slot.config.clone()).await?);
+            self.emit_status(runtime, WorkerStatus::Starting);
+            match WorkerProcess::start(slot.config.clone()).await {
+                Ok(process) => slot.process = Some(process),
+                Err(error) => {
+                    self.emit_status(
+                        runtime,
+                        WorkerStatus::Failed {
+                            message: error.to_string(),
+                        },
+                    );
+                    return Err(error);
+                }
+            }
         }
         let process = slot.process.as_mut().expect("started");
         self.active_pids.write().insert(runtime, process.pid);
-        let _ = self.statuses.send((
+        self.emit_status(
             runtime,
             WorkerStatus::Busy {
                 pid: process.pid,
                 task_id,
             },
-        ));
+        );
         let result = process.inspect_paths(roots, max_items, &self.events).await;
         self.active_pids.write().remove(&runtime);
-        if let Some(reason) = process.should_recycle() {
-            let _ = self
-                .statuses
-                .send((runtime, WorkerStatus::Recycling { reason }));
+        if let Some(reason) = process.should_recycle_immediately() {
+            self.emit_status(runtime, WorkerStatus::Recycling { reason });
             if let Some(process) = slot.process.take() {
                 process.shutdown().await;
             }
+            self.emit_status(runtime, WorkerStatus::Stopped);
         } else {
-            let _ = self.statuses.send((
+            self.emit_status(
                 runtime,
                 WorkerStatus::Ready {
                     pid: process.pid,
                     tasks_completed: process.tasks_completed,
                 },
-            ));
+            );
         }
         result
     }
@@ -679,17 +759,15 @@ impl WorkerSupervisor {
         steps: Vec<PlanStep>,
     ) -> Result<Vec<Value>, WorkerError> {
         let runtime = config.runtime;
-        let _ = self.statuses.send((runtime, WorkerStatus::Starting));
+        self.emit_status(runtime, WorkerStatus::Starting);
         let mut process = WorkerProcess::start(config).await?;
         let pid = process.pid;
-        let _ = self
-            .statuses
-            .send((runtime, WorkerStatus::Busy { pid, task_id }));
+        self.emit_status(runtime, WorkerStatus::Busy { pid, task_id });
         let result = process
             .execute(task_id, plan_hash, steps, &self.events)
             .await;
         process.shutdown().await;
-        let _ = self.statuses.send((runtime, WorkerStatus::Stopped));
+        self.emit_status(runtime, WorkerStatus::Stopped);
         result
     }
 
@@ -698,7 +776,7 @@ impl WorkerSupervisor {
         if let Some(pid) = active_pid {
             kill_pid(pid).await;
             self.active_pids.write().remove(&runtime);
-            let _ = self.statuses.send((runtime, WorkerStatus::Stopped));
+            self.emit_status(runtime, WorkerStatus::Stopped);
             return Err(WorkerError::Cancelled);
         }
         let slot = self
@@ -713,7 +791,7 @@ impl WorkerSupervisor {
         };
         let result = process.hard_cancel().await;
         slot.process = None;
-        let _ = self.statuses.send((runtime, WorkerStatus::Stopped));
+        self.emit_status(runtime, WorkerStatus::Stopped);
         result
     }
 
@@ -729,7 +807,7 @@ impl WorkerSupervisor {
         for (runtime, pid) in active {
             self.active_pids.write().remove(&runtime);
             kill_pid(pid).await;
-            let _ = self.statuses.send((runtime, WorkerStatus::Stopped));
+            self.emit_status(runtime, WorkerStatus::Stopped);
         }
         let slots: Vec<_> = self.slots.read().values().cloned().collect();
         for slot in slots {

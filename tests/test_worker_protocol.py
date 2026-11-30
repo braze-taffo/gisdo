@@ -255,3 +255,122 @@ def test_severe_classification_spares_routine_gp_failures():
         assert raised == "protocol", raised
     finally:
         sys.path.remove(common)
+
+
+def test_memory_layer_output_and_hybrid_extent_input_pass_validation(tmp_path, monkeypatch):
+    common = os.path.join(ROOT, "workers", "common")
+    sys.path.insert(0, common)
+    try:
+        import worker_core
+
+        source = tmp_path / "roads.shp"
+        source.write_bytes(b"x" * 1024)
+        monkeypatch.setattr(worker_core, "validate_input_compatibility", lambda arcpy, path, dt: None)
+
+        # 1. MakeFeatureLayer 的 out_layer 是纯内存图层，不应要求绝对路径。
+        make_schema = [
+            {"name": "in_features", "datatype": u"要素图层", "direction": "Input", "required": True, "derived": False},
+            {"name": "out_layer", "datatype": u"要素图层", "direction": "Output", "required": True, "derived": False},
+        ]
+        monkeypatch.setattr(worker_core, "parameter_schema", lambda arcpy, tb, tool: make_schema)
+        _, _, _, outputs, _ = worker_core.validate_official_step(
+            worker_core.FakeArcpy(),
+            {
+                "id": "make_lyr",
+                "tool": "management.MakeFeatureLayer",
+                "params": {"in_features": str(source), "out_layer": "roads_lyr"},
+            },
+        )
+        assert outputs == []
+
+        # 2. management.Clip 的 rectangle 同时接受包络矩形与要素类：传坐标范围字符串不应报缺失文件。
+        clip_schema = [
+            {"name": "in_raster", "datatype": u"栅格数据集", "direction": "Input", "required": True, "derived": False},
+            {"name": "rectangle", "datatype": [u"包络矩形", u"要素类"], "direction": "Input", "required": True, "derived": False},
+            {"name": "out_raster", "datatype": u"栅格数据集", "direction": "Output", "required": True, "derived": False},
+        ]
+        monkeypatch.setattr(worker_core, "parameter_schema", lambda arcpy, tb, tool: clip_schema)
+        out_tif = tmp_path / "clip.tif"
+        _, _, _, outputs, _ = worker_core.validate_official_step(
+            worker_core.FakeArcpy(),
+            {
+                "id": "clip_raster",
+                "tool": "management.Clip",
+                "params": {
+                    "in_raster": str(source),
+                    "rectangle": "113.0 23.0 114.0 24.0",
+                    "out_raster": str(out_tif),
+                },
+            },
+        )
+        assert outputs == [str(out_tif)]
+    finally:
+        sys.path.remove(common)
+
+
+def test_polymorphic_union_input_validation_and_arcmap_compat(tmp_path, monkeypatch):
+    common = os.path.join(ROOT, "workers", "common")
+    sys.path.insert(0, common)
+    try:
+        import worker_core
+
+        shp = tmp_path / "parcels.shp"
+        shp.write_bytes(b"x" * 64)
+        tif = tmp_path / "dem.tif"
+        tif.write_bytes(b"y" * 64)
+
+        class PolyArcpy(worker_core.FakeArcpy):
+            @staticmethod
+            def Describe(path):
+                class Desc(object):
+                    pass
+                d = Desc()
+                if str(path).lower().endswith(".shp"):
+                    d.dataType = "ShapeFile"
+                    d.datasetType = "FeatureClass"
+                    d.shapeType = "Polygon"
+                else:
+                    d.dataType = "RasterDataset"
+                    d.datasetType = "RasterDataset"
+                    d.shapeType = None
+                return d
+
+        arcpy_like = PolyArcpy()
+        # 联合类型（表视图 | 栅格目录 | 栅格数据集）：Shapefile 必须通过校验。
+        worker_core.validate_input_compatibility(arcpy_like, str(shp), [u"表视图", u"栅格目录", u"栅格数据集"])
+        # 联合类型（要素类 | 栅格数据集）：Shapefile 与 Raster 均应通过。
+        worker_core.validate_input_compatibility(arcpy_like, str(shp), [u"要素类", u"栅格数据集"])
+        worker_core.validate_input_compatibility(arcpy_like, str(tif), [u"要素类", u"栅格数据集"])
+        # 纯栅格参数：Shapefile 必须被拒绝。
+        try:
+            worker_core.validate_input_compatibility(arcpy_like, str(shp), [u"栅格数据集"])
+            assert False, "expected ProtocolError for shapefile passed to raster-only parameter"
+        except worker_core.ProtocolError:
+            pass
+
+        # ArcMap 10.x 兼容：参数名大小写归一化 + PYTHON3 自动降级为 PYTHON_9.3。
+        calc_schema = [
+            {"name": "In_Table", "datatype": [u"表视图", u"栅格数据集"], "direction": "Input", "required": True, "derived": False},
+            {"name": "field", "datatype": u"字段", "direction": "Input", "required": True, "derived": False},
+            {"name": "expression", "datatype": u"字符串", "direction": "Input", "required": True, "derived": False},
+            {"name": "expression_type", "datatype": u"字符串", "direction": "Input", "required": False, "derived": False},
+        ]
+        monkeypatch.setattr(worker_core, "parameter_schema", lambda arcpy, tb, tool: calc_schema)
+        _, _, params, _, _ = worker_core.validate_official_step(
+            arcpy_like,
+            {
+                "id": "calc",
+                "tool": "management.CalculateField",
+                "params": {
+                    "in_table": str(shp),
+                    "field": "AREA_M2",
+                    "expression": "!shape.area@squaremeters!",
+                    "expression_type": "PYTHON3",
+                },
+            },
+            runtime_kind="arcmap",
+        )
+        assert params["In_Table"] == str(shp)
+        assert params["expression_type"] == "PYTHON_9.3"
+    finally:
+        sys.path.remove(common)

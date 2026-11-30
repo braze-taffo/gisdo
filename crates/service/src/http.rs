@@ -120,7 +120,27 @@ async fn ws_upgrade(State(state): State<HttpState>, ws: WebSocketUpgrade) -> imp
 async fn socket_loop(socket: WebSocket, backend: Arc<Backend>) {
     let (mut sender, mut receiver) = socket.split();
     let mut events = backend.subscribe();
+    // 建连后立即推送一次当前各 Worker 真实状态，避免页面/插件错失启动期状态。
+    let initial_frames: Vec<String> = backend
+        .workers
+        .current_statuses()
+        .into_iter()
+        .map(|(runtime, status)| {
+            let detail = serde_json::to_value(&status).unwrap_or_default();
+            let name = detail.get("status").cloned().unwrap_or_default();
+            json!({
+                "event": "worker_status",
+                "payload": {"runtime": runtime, "status": name, "detail": detail}
+            })
+            .to_string()
+        })
+        .collect();
     let send = async {
+        for frame in initial_frames {
+            if sender.send(Message::Text(frame.into())).await.is_err() {
+                return;
+            }
+        }
         loop {
             match events.recv().await {
                 Ok(event) => {

@@ -259,6 +259,26 @@ PY_DATASET_PREFIXES = (
     "gplayer", "gpfeature", "gpraster", "gptable",
 )
 
+# 纯内存图层/视图输出类型：Output 方向遇到这些类型（如 MakeFeatureLayer.out_layer）
+# 是内存图层名而非磁盘文件路径，不要求绝对路径也不做磁盘产物校验。
+MEMORY_LAYER_OUTPUT_DATATYPES = frozenset([
+    u"feature layer", u"table view", u"raster layer", u"mosaic layer", u"layer",
+    u"gpfeaturelayer", u"gprasterlayer", u"gptableview", u"gplayer",
+    u"要素图层", u"表视图", u"栅格图层", u"镶嵌图层", u"图层",
+])
+
+# 常见值类型：用于识别混合参数（例如 management.Clip.rectangle 同时接受包络矩形和要素类）。
+VALUE_LIKE_DATATYPES = frozenset([
+    u"string", u"boolean", u"double", u"long", u"field", u"value table",
+    u"sql expression", u"linear unit", u"extent", u"envelope",
+    u"spatial reference", u"coordinate system", u"point", u"date",
+    u"area unit", u"time unit", u"analysis cell size", u"cell size xy",
+    u"字符串", u"布尔型", u"双精度型", u"长整型", u"字段", u"值表",
+    u"sql 表达式", u"线性单位", u"范围", u"包络矩形",
+    u"空间参考", u"坐标系", u"点", u"日期",
+    u"面积单位", u"时间单位", u"分析像元大小", u"像元大小 xy",
+])
+
 
 def datatype_components(datatype):
     if isinstance(datatype, (list, tuple)):
@@ -282,6 +302,36 @@ def looks_like_dataset_type(datatype):
     return False
 
 
+def is_memory_layer_output_type(datatype):
+    components = datatype_components(datatype)
+    return bool(components) and all(c in MEMORY_LAYER_OUTPUT_DATATYPES for c in components)
+
+
+def is_hybrid_dataset_type(datatype):
+    components = datatype_components(datatype)
+    if not components:
+        return False
+    has_path = any(
+        c in PATH_LIKE_DATATYPES or c.startswith(PY_DATASET_PREFIXES)
+        for c in components
+    )
+    has_value = any(c in VALUE_LIKE_DATATYPES for c in components)
+    return has_path and has_value
+
+
+def looks_like_path_value(value):
+    text = to_text(value or "").strip()
+    if not text:
+        return False
+    if os.path.isabs(text) or text.startswith("\\\\"):
+        return True
+    lower = text.lower()
+    for ext in (".shp", ".gdb", ".mdb", ".sde", ".tif", ".tiff", ".img", ".dbf", ".csv", ".gpkg", ".geojson", ".lyr", ".lyrx"):
+        if lower.endswith(ext):
+            return True
+    return False
+
+
 def values(value):
     if isinstance(value, list):
         return value
@@ -296,31 +346,84 @@ def _requires_table(joined):
     return has_table and not is_value_table
 
 
+GENERIC_DATASET_DATATYPES = frozenset([
+    u"dataset", u"data element", u"geographic dataset", u"composite geodataset",
+    u"layer", u"group layer",
+    u"数据集", u"数据元素", u"地理数据集", u"复合地理数据集", u"图层", u"编组图层",
+])
+
+CONTAINER_DATATYPES = frozenset([
+    u"workspace", u"folder", u"bim file workspace", u"deworkspace", u"defolder",
+    u"工作空间", u"文件夹", u"bim 文件工作空间",
+])
+
+
 def validate_input_compatibility(arcpy, path, datatype):
-    """Reject containers where a geoprocessing parameter requires a dataset."""
-    joined = " ".join(datatype_components(datatype))
-    requires_feature = "feature" in joined or u"要素" in joined
-    requires_raster = "raster" in joined or u"栅格" in joined
-    requires_table = _requires_table(joined)
-    if not (requires_feature or requires_raster or requires_table):
+    """Reject incompatible dataset types using UNION semantics for polymorphic parameters."""
+    components = datatype_components(datatype)
+    if not components:
         return
+    # 若参数接受通用数据集/数据元素/容器，放行由 ArcPy 自行校验。
+    if any(c in GENERIC_DATASET_DATATYPES or c in CONTAINER_DATATYPES for c in components):
+        return
+    allows_feature = any("feature" in c or u"要素" in c for c in components)
+    allows_raster = any("raster" in c or u"栅格" in c for c in components)
+    allows_table = any(_requires_table(c) for c in components)
+    if not (allows_feature or allows_raster or allows_table):
+        return
+    # 拒绝普通文件夹作为数据集输入（但允许 ESRI Grid 目录或 .gdb 等可由 Describe 识别的栅格）。
     if os.path.isdir(path):
+        try:
+            description = arcpy.Describe(path)
+        except Exception:
+            raise ProtocolError(
+                "input parameter requires a dataset, but a folder/workspace was provided: %s" % path
+            )
+        dir_kind = to_text(getattr(description, "dataType", "") or "").lower()
+        if dir_kind in ("folder", "workspace", "file", "") or "folder" in dir_kind or "workspace" in dir_kind:
+            raise ProtocolError(
+                "input parameter requires a dataset, but a folder/workspace was provided: %s" % path
+            )
+    else:
+        try:
+            description = arcpy.Describe(path)
+        except Exception as error:
+            raise ProtocolError("cannot describe input dataset %s: %s" % (path, error))
+    actual_is_feature = bool(getattr(description, "shapeType", None))
+    actual_kind = (
+        to_text(getattr(description, "dataType", "") or "")
+        + " "
+        + to_text(getattr(description, "datasetType", "") or "")
+    ).lower()
+    actual_is_raster = "raster" in actual_kind or u"栅格" in actual_kind
+    # 在 ArcGIS 中，要素类/Shapefile 本身就是合法的表视图（CalculateField/AddField/Statistics 均支持）。
+    actual_is_table = (
+        actual_is_feature
+        or "table" in actual_kind
+        or "dbase" in actual_kind
+        or "text" in actual_kind
+        or u"表" in actual_kind
+    )
+    matched = (
+        (allows_feature and actual_is_feature)
+        or (allows_raster and actual_is_raster)
+        or (allows_table and actual_is_table)
+    )
+    if not matched:
+        expected = []
+        if allows_feature:
+            expected.append("feature")
+        if allows_raster:
+            expected.append("raster")
+        if allows_table:
+            expected.append("table")
         raise ProtocolError(
-            "input parameter requires a dataset, but a folder/workspace was provided: %s" % path
+            "input parameter requires %s dataset, got %s: %s"
+            % ("/".join(expected), actual_kind.strip() or "unknown", path)
         )
-    try:
-        description = arcpy.Describe(path)
-    except Exception as error:
-        raise ProtocolError("cannot describe input dataset %s: %s" % (path, error))
-    if requires_feature and not getattr(description, "shapeType", None):
-        raise ProtocolError("input parameter requires a feature dataset: %s" % path)
-    if requires_raster:
-        actual = to_text(getattr(description, "dataType", "") or getattr(description, "datasetType", "")).lower()
-        if "raster" not in actual and u"栅格" not in actual:
-            raise ProtocolError("input parameter requires a raster dataset: %s" % path)
 
 
-def validate_official_step(arcpy, step):
+def validate_official_step(arcpy, step, runtime_kind=None):
     tool = step.get("tool") or ""
     if tool.lower() in ("getcount", "management.getcount"):
         raise ProtocolError("GetCount is redundant; validation is automatic")
@@ -329,10 +432,21 @@ def validate_official_step(arcpy, step):
     toolbox, tool_name = tool.split(".", 1)
     if toolbox not in ALLOWED_TOOLBOXES:
         raise ProtocolError("toolbox is not allowed: %s" % toolbox)
-    params = step.get("params") or {}
-    if not isinstance(params, dict):
+    raw_params = step.get("params") or {}
+    if not isinstance(raw_params, dict):
         raise ProtocolError("params must be an object")
     schema = parameter_schema(arcpy, toolbox, tool_name)
+    # 兼容 Pro 与 ArcMap 10.x 之间的参数名大小写差异（例如 Input_Features vs input_features）。
+    by_lower = dict((item["name"].lower(), item["name"]) for item in schema)
+    params = {}
+    for key, val in raw_params.items():
+        canonical = by_lower.get(to_text(key).lower(), key)
+        params[canonical] = val
+    # ArcMap 10.x 的 CalculateField 不支持 "PYTHON3"，自动兼容映射为 "PYTHON_9.3"。
+    if runtime_kind == "arcmap" and tool_name.lower() == "calculatefield":
+        expr_type = params.get("expression_type")
+        if isinstance(expr_type, (bytes, type(u""))) and to_text(expr_type).strip().upper() == "PYTHON3":
+            params["expression_type"] = "PYTHON_9.3"
     known = set(item["name"] for item in schema)
     unknown = sorted(set(params) - known)
     if unknown:
@@ -342,16 +456,21 @@ def validate_official_step(arcpy, step):
         raise ProtocolError("missing required parameters for %s: %s" % (tool, ", ".join(missing)))
     inputs = []
     outputs = []
-    has_output_param = any(item["direction"] == "Output" for item in schema)
+    has_disk_output_param = any(
+        item["direction"] == "Output" and not is_memory_layer_output_type(item["datatype"])
+        for item in schema
+    )
     for item in schema:
         if item["name"] not in params or not looks_like_dataset_type(item["datatype"]):
             continue
         targets = [to_text(raw) for raw in values(params[item["name"]]) if isinstance(raw, (bytes, type(u"")))]
         if item["direction"] == "Output":
-            if item.get("derived"):
+            if item.get("derived") or is_memory_layer_output_type(item["datatype"]):
                 continue
             outputs.extend(targets)
         elif item["direction"] == "Input":
+            if is_hybrid_dataset_type(item["datatype"]):
+                targets = [t for t in targets if looks_like_path_value(t)]
             inputs.extend(targets)
     input_types = {}
     for item in schema:
@@ -370,7 +489,7 @@ def validate_official_step(arcpy, step):
         if arcpy.Exists(path) or os.path.exists(path):
             raise ProtocolError("output already exists: %s" % path)
     validate_free_space(inputs, outputs)
-    return toolbox, tool_name, coerce_official_params(arcpy, schema, params), outputs, has_output_param
+    return toolbox, tool_name, coerce_official_params(arcpy, schema, params), outputs, has_disk_output_param
 
 
 def dataset_bytes(path):
@@ -772,20 +891,31 @@ def execute_step(arcpy, runtime_kind, request_id, step):
     emit({"type": "step_started", "request_id": request_id, "step_id": step_id})
     started = time.time()
     write_started = False
+    outputs = []
+    in_place_or_destructive = False
     artifacts = []
     try:
         if step.get("tool") in CUSTOM_TOOLS:
             write_started = step.get("tool") in ("package_project",)
+            in_place_or_destructive = write_started
             result, artifacts = run_custom(arcpy, runtime_kind, step)
         else:
-            toolbox, tool_name, params, outputs, has_output_param = validate_official_step(arcpy, step)
+            toolbox, tool_name, params, outputs, has_disk_output_param = validate_official_step(
+                arcpy, step, runtime_kind=runtime_kind
+            )
+            tb_module = getattr(arcpy, toolbox, None)
+            function = getattr(tb_module, tool_name, None) if tb_module is not None else None
+            if function is None:
+                raise ProtocolError(
+                    "tool %s.%s is not available in %s runtime" % (toolbox, tool_name, runtime_kind)
+                )
             emit({"type": "progress", "request_id": request_id, "step_id": step_id, "percent": 5.0, "message": "validation complete"})
             arcpy.env.overwriteOutput = False
-            write_started = (
-                bool(outputs) or has_output_param or is_destructive_tool(step.get("tool"))
+            in_place_or_destructive = (
+                (not outputs and has_disk_output_param) or is_destructive_tool(step.get("tool"))
             )
+            write_started = bool(outputs) or in_place_or_destructive
             ensure_output_parents(outputs)
-            function = getattr(getattr(arcpy, toolbox), tool_name)
             tool_result = function(**params)
             emit({"type": "progress", "request_id": request_id, "step_id": step_id, "percent": 85.0, "message": to_text(arcpy.GetMessages())})
             validations = [validate_output(arcpy, path, step.get("validation") or "dataset") for path in outputs]
@@ -796,10 +926,25 @@ def execute_step(arcpy, runtime_kind, request_id, step):
         emit({"type": "step_completed", "request_id": request_id, "step_id": step_id, "result": result, "artifacts": artifacts})
         return result
     except Exception as error:
+        # 仅创建新产物（非原地修改/删除）的工具若在参数检查阶段就报错且磁盘上
+        # 未产生任何声明输出，则数据未受损，允许编排器自动重规划修正参数。
+        effective_write_started = write_started
+        if write_started and outputs and not in_place_or_destructive:
+            any_created = False
+            for out_path in outputs:
+                try:
+                    if arcpy.Exists(out_path) or os.path.exists(out_path):
+                        any_created = True
+                        break
+                except Exception:
+                    any_created = True
+                    break
+            if not any_created:
+                effective_write_started = False
         emit({
             "type": "error", "request_id": request_id, "step_id": step_id,
             "code": type(error).__name__, "message": to_text(error),
-            "write_started": write_started,
+            "write_started": effective_write_started,
             "severe": severe_failure(arcpy, error),
         })
         raise

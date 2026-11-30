@@ -24,6 +24,7 @@ export interface Project {
   project_dir: string;
   map_output_dir: string;
   created_at: string;
+  archived?: boolean;
 }
 
 export interface Conversation {
@@ -32,6 +33,7 @@ export interface Conversation {
   title: string;
   created_at: string;
   updated_at: string;
+  archived?: boolean;
 }
 
 export interface PlanStep {
@@ -70,6 +72,7 @@ export interface BootstrapPayload {
   tool_count: number;
   stable_prefix_hash: string;
   data_model: string;
+  worker_statuses?: Record<string, WorkerState>;
 }
 
 export interface RuntimeConfig {

@@ -53,6 +53,11 @@ export function useBackendEvents() {
       on<{ task_id: string; token: string }>("assistant_token", ({ task_id, token }) =>
         store().queueAssistantToken(task_id, token),
       ),
+      on<{ task_id?: string; line?: string }>("log_line", (payload) => {
+        if (payload?.task_id && typeof payload.line === "string") {
+          store().appendTaskLog(payload.task_id, payload.line);
+        }
+      }),
       on<{ task_id: string; report: string }>("task_completed", ({ task_id, report }) => {
         const state = store();
         const conversationId = state.taskConversations[task_id];
@@ -63,20 +68,29 @@ export function useBackendEvents() {
       }),
       on<{ task_id: string; message: string; uncertain_outputs?: string[] }>(
         "task_failed",
-        ({ task_id, message }) => {
+        ({ task_id, message, uncertain_outputs }) => {
           const state = store();
+          const conversationId = state.taskConversations[task_id];
           const current = state.tasks[task_id]?.status;
+          const suffix =
+            uncertain_outputs && uncertain_outputs.length > 0
+              ? `\n\n**状态不确定的输出路径（请人工检查）：**\n${uncertain_outputs.map((p) => `- \`${p}\``).join("\n")}`
+              : "";
           if (current && NON_FAILURE_STATUSES.has(current)) {
-            // 取消/uncertain 的终态由 task_status 事件表达，不追加失败文案。
+            if (current === "uncertain" && suffix) {
+              state.queueAssistantToken(task_id, `\n\n> 任务中断（结果不确定）：${message}${suffix}`);
+            }
             state.finishAssistant(task_id, "");
             state.clearPending(task_id);
+            if (conversationId) void queryClient.invalidateQueries({ queryKey: ["messages", conversationId] });
             return;
           }
           // 失败文案走合并窗口：直接 append 会排在缓冲 token 之前造成乱序（审查 M3）。
-          state.queueAssistantToken(task_id, `\n\n> 任务失败：${message}`);
+          state.queueAssistantToken(task_id, `\n\n> 任务失败：${message}${suffix}`);
           state.finishAssistant(task_id, "");
           state.setTaskStatus(task_id, "failed");
           state.clearPending(task_id);
+          if (conversationId) void queryClient.invalidateQueries({ queryKey: ["messages", conversationId] });
         },
       ),
       // HTTP 模式断线重连成功后：事件断档期间的状态靠全量刷新追平。

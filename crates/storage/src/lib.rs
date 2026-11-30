@@ -13,7 +13,7 @@ use serde_json::Value;
 use thiserror::Error;
 use uuid::Uuid;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const KEYRING_SERVICE: &str = "GISdo";
 const PREVIEW_KEYRING_SERVICE: &str = "GISdo Next";
 const LLM_KEY_ACCOUNT: &str = "llm-api-key";
@@ -201,8 +201,8 @@ impl Database {
             "CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS settings (id INTEGER PRIMARY KEY CHECK (id = 1), body_json TEXT NOT NULL, updated_at TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS runtimes (kind TEXT PRIMARY KEY, python_path TEXT NOT NULL, version TEXT, healthy INTEGER NOT NULL DEFAULT 0, probed_at TEXT);
-             CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, project_dir TEXT NOT NULL, map_output_dir TEXT NOT NULL, created_at TEXT NOT NULL);
-             CREATE TABLE IF NOT EXISTS conversations (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), title TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, project_dir TEXT NOT NULL, map_output_dir TEXT NOT NULL, created_at TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE IF NOT EXISTS conversations (id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), title TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0);
              CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL REFERENCES conversations(id), role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, conversation_id TEXT, goal TEXT NOT NULL, status TEXT NOT NULL, plan_json TEXT, plan_hash TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS steps (task_id TEXT NOT NULL REFERENCES tasks(id), step_id TEXT NOT NULL, status TEXT NOT NULL, result_json TEXT, started_at TEXT, completed_at TEXT, PRIMARY KEY(task_id, step_id));
@@ -212,6 +212,18 @@ impl Database {
              CREATE INDEX IF NOT EXISTS idx_conversations_project ON conversations(project_id, updated_at DESC);
              CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id, created_at);
              CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status, updated_at DESC);"
+        )?;
+        ensure_column(
+            &transaction,
+            "projects",
+            "archived",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_column(
+            &transaction,
+            "conversations",
+            "archived",
+            "INTEGER NOT NULL DEFAULT 0",
         )?;
         transaction.execute(
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES (?1, ?2)",
@@ -251,7 +263,9 @@ impl Database {
     }
 
     pub fn list_projects(&self) -> Result<Vec<Project>, StorageError> {
-        let mut statement = self.connection.prepare("SELECT id,name,project_dir,map_output_dir,created_at FROM projects ORDER BY created_at")?;
+        let mut statement = self.connection.prepare(
+            "SELECT id,name,project_dir,map_output_dir,created_at,archived FROM projects ORDER BY archived ASC, created_at ASC",
+        )?;
         let rows = statement.query_map([], |row| {
             Ok(Project {
                 id: parse_uuid(row.get::<_, String>(0)?),
@@ -259,6 +273,7 @@ impl Database {
                 project_dir: PathBuf::from(row.get::<_, String>(2)?),
                 map_output_dir: PathBuf::from(row.get::<_, String>(3)?),
                 created_at: parse_time(row.get::<_, String>(4)?),
+                archived: row.get::<_, i64>(5)? != 0,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -266,15 +281,56 @@ impl Database {
 
     pub fn upsert_project(&self, project: &Project) -> Result<(), StorageError> {
         self.connection.execute(
-            "INSERT INTO projects(id,name,project_dir,map_output_dir,created_at) VALUES(?1,?2,?3,?4,?5)
-             ON CONFLICT(id) DO UPDATE SET name=excluded.name, project_dir=excluded.project_dir, map_output_dir=excluded.map_output_dir",
-            params![project.id.to_string(), project.name, project.project_dir.to_string_lossy(), project.map_output_dir.to_string_lossy(), project.created_at.to_rfc3339()],
+            "INSERT INTO projects(id,name,project_dir,map_output_dir,created_at,archived) VALUES(?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(id) DO UPDATE SET name=excluded.name, project_dir=excluded.project_dir, map_output_dir=excluded.map_output_dir, archived=excluded.archived",
+            params![
+                project.id.to_string(),
+                project.name,
+                project.project_dir.to_string_lossy(),
+                project.map_output_dir.to_string_lossy(),
+                project.created_at.to_rfc3339(),
+                i64::from(project.archived),
+            ],
         )?;
         Ok(())
     }
 
+    pub fn set_project_archived(
+        &self,
+        project_id: Uuid,
+        archived: bool,
+    ) -> Result<bool, StorageError> {
+        let affected = self.connection.execute(
+            "UPDATE projects SET archived=?1 WHERE id=?2",
+            params![i64::from(archived), project_id.to_string()],
+        )?;
+        Ok(affected > 0)
+    }
+
+    pub fn delete_project(&self, project_id: Uuid) -> Result<bool, StorageError> {
+        let id = project_id.to_string();
+        let transaction = self.connection.unchecked_transaction()?;
+        transaction.execute(
+            "UPDATE tasks SET conversation_id = NULL WHERE conversation_id IN (SELECT id FROM conversations WHERE project_id=?1)",
+            params![&id],
+        )?;
+        transaction.execute(
+            "DELETE FROM messages WHERE conversation_id IN (SELECT id FROM conversations WHERE project_id=?1)",
+            params![&id],
+        )?;
+        transaction.execute(
+            "DELETE FROM conversations WHERE project_id=?1",
+            params![&id],
+        )?;
+        let affected = transaction.execute("DELETE FROM projects WHERE id=?1", params![&id])?;
+        transaction.commit()?;
+        Ok(affected > 0)
+    }
+
     pub fn list_conversations(&self, project_id: Uuid) -> Result<Vec<Conversation>, StorageError> {
-        let mut statement = self.connection.prepare("SELECT id,title,created_at,updated_at FROM conversations WHERE project_id=?1 ORDER BY updated_at DESC")?;
+        let mut statement = self.connection.prepare(
+            "SELECT id,title,created_at,updated_at,archived FROM conversations WHERE project_id=?1 ORDER BY archived ASC, updated_at DESC",
+        )?;
         let rows = statement.query_map([project_id.to_string()], |row| {
             Ok(Conversation {
                 id: parse_uuid(row.get::<_, String>(0)?),
@@ -282,6 +338,7 @@ impl Database {
                 title: row.get(1)?,
                 created_at: parse_time(row.get::<_, String>(2)?),
                 updated_at: parse_time(row.get::<_, String>(3)?),
+                archived: row.get::<_, i64>(4)? != 0,
             })
         })?;
         Ok(rows.collect::<Result<Vec<_>, _>>()?)
@@ -289,11 +346,51 @@ impl Database {
 
     pub fn upsert_conversation(&self, conversation: &Conversation) -> Result<(), StorageError> {
         self.connection.execute(
-            "INSERT INTO conversations(id,project_id,title,created_at,updated_at) VALUES(?1,?2,?3,?4,?5)
-             ON CONFLICT(id) DO UPDATE SET title=excluded.title, updated_at=excluded.updated_at",
-            params![conversation.id.to_string(), conversation.project_id.to_string(), conversation.title, conversation.created_at.to_rfc3339(), conversation.updated_at.to_rfc3339()],
+            "INSERT INTO conversations(id,project_id,title,created_at,updated_at,archived) VALUES(?1,?2,?3,?4,?5,?6)
+             ON CONFLICT(id) DO UPDATE SET title=excluded.title, updated_at=excluded.updated_at, archived=excluded.archived",
+            params![
+                conversation.id.to_string(),
+                conversation.project_id.to_string(),
+                conversation.title,
+                conversation.created_at.to_rfc3339(),
+                conversation.updated_at.to_rfc3339(),
+                i64::from(conversation.archived),
+            ],
         )?;
         Ok(())
+    }
+
+    pub fn set_conversation_archived(
+        &self,
+        conversation_id: Uuid,
+        archived: bool,
+    ) -> Result<bool, StorageError> {
+        let affected = self.connection.execute(
+            "UPDATE conversations SET archived=?1, updated_at=?2 WHERE id=?3",
+            params![
+                i64::from(archived),
+                Utc::now().to_rfc3339(),
+                conversation_id.to_string(),
+            ],
+        )?;
+        Ok(affected > 0)
+    }
+
+    pub fn delete_conversation(&self, conversation_id: Uuid) -> Result<bool, StorageError> {
+        let id = conversation_id.to_string();
+        let transaction = self.connection.unchecked_transaction()?;
+        transaction.execute(
+            "UPDATE tasks SET conversation_id = NULL WHERE conversation_id=?1",
+            params![&id],
+        )?;
+        transaction.execute(
+            "DELETE FROM messages WHERE conversation_id=?1",
+            params![&id],
+        )?;
+        let affected =
+            transaction.execute("DELETE FROM conversations WHERE id=?1", params![&id])?;
+        transaction.commit()?;
+        Ok(affected > 0)
     }
 
     pub fn append_message(&self, message: &Message) -> Result<(), StorageError> {
@@ -326,6 +423,35 @@ impl Database {
         Ok(())
     }
 
+    /// 按最近更新时间返回指定会话的历史任务记录（含计划与预期产物），
+    /// 供多轮对话规划在跨重启或长会话中引用此前生成的真实路径。
+    pub fn list_conversation_tasks(
+        &self,
+        conversation_id: Uuid,
+        limit: usize,
+    ) -> Result<Vec<TaskRecord>, StorageError> {
+        let mut statement = self.connection.prepare(
+            "SELECT id,conversation_id,goal,status,plan_json,plan_hash,created_at,updated_at
+             FROM tasks WHERE conversation_id=?1 ORDER BY updated_at DESC LIMIT ?2",
+        )?;
+        let rows =
+            statement.query_map(params![conversation_id.to_string(), limit as i64], |row| {
+                let status_raw: String = row.get(3)?;
+                let plan_raw: Option<String> = row.get(4)?;
+                Ok(TaskRecord {
+                    id: parse_uuid(row.get::<_, String>(0)?),
+                    conversation_id: row.get::<_, Option<String>>(1)?.map(parse_uuid),
+                    goal: row.get(2)?,
+                    status: serde_json::from_str(&status_raw).unwrap_or(TaskStatus::Failed),
+                    plan: plan_raw.and_then(|json| serde_json::from_str(&json).ok()),
+                    plan_hash: row.get(5)?,
+                    created_at: parse_time(row.get::<_, String>(6)?),
+                    updated_at: parse_time(row.get::<_, String>(7)?),
+                })
+            })?;
+        Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    }
+
     pub fn save_step_result(
         &self,
         task_id: Uuid,
@@ -342,7 +468,7 @@ impl Database {
         results: &[gisdo_domain::StepResult],
     ) -> Result<(), StorageError> {
         let now = Utc::now().to_rfc3339();
-        let mut transaction = self.connection.unchecked_transaction()?;
+        let transaction = self.connection.unchecked_transaction()?;
         for result in results {
             transaction.execute(
                 "INSERT INTO steps(task_id,step_id,status,result_json,started_at,completed_at) VALUES(?1,?2,'completed',?3,NULL,?4)
@@ -477,17 +603,20 @@ impl Database {
             return Ok(());
         }
         let legacy: LegacySettings = serde_json::from_slice(&fs::read(path)?)?;
-        // 仅在应用内还没有任何设置行（真正的首次导入）时才写入凭据；
-        // 否则旧版 settings.json 的任何字节变化触发重导入时，
-        // 会把凭据管理器里用户后来配置的新 Key 静默覆盖回旧值。
+        // 仅在应用内还没有任何设置行且系统凭据库里尚未存在 Key 时才写入凭据；
+        // 避免新建/切换数据库或旧版 settings.json 触发导入时，把用户已在
+        // Windows 凭据管理器里配置的新 Key 静默覆盖回旧值。
         let settings_present: bool = transaction
             .query_row("SELECT COUNT(*) FROM settings WHERE id=1", [], |row| {
                 row.get::<_, i64>(0)
             })
             .map(|count| count > 0)
             .unwrap_or(false);
+        let existing_credential = credentials.get(LLM_KEY_ACCOUNT)?.is_some();
         let credential_ref = if legacy.ai_api_key.is_empty() || settings_present {
             None
+        } else if existing_credential {
+            Some(LLM_KEY_ACCOUNT.to_owned())
         } else {
             credentials.set(LLM_KEY_ACCOUNT, &legacy.ai_api_key)?;
             Some(LLM_KEY_ACCOUNT.to_owned())
@@ -670,6 +799,29 @@ struct LegacyMessage {
     content: Value,
 }
 
+/// 幂等补列：老版本 SQLite 数据库升级时按需 `ALTER TABLE ADD COLUMN`，不丢现有数据。
+fn ensure_column(
+    transaction: &Transaction<'_>,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> Result<(), rusqlite::Error> {
+    let pragma = format!("PRAGMA table_info({table})");
+    let mut statement = transaction.prepare(&pragma)?;
+    let exists = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .filter_map(Result::ok)
+        .any(|name| name.eq_ignore_ascii_case(column));
+    drop(statement);
+    if !exists {
+        transaction.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 fn enum_json<T: serde::Serialize>(value: &T) -> String {
     serde_json::to_value(value)
         .ok()
@@ -768,6 +920,56 @@ mod tests {
             db.scalar_i64("SELECT COUNT(*) FROM tasks WHERE status='uncertain'"),
             1
         );
+    }
+
+    #[test]
+    fn projects_and_conversations_support_archive_and_delete() {
+        let db = Database::open_memory().unwrap();
+        let now = Utc::now();
+        let project = Project {
+            id: Uuid::new_v4(),
+            name: "测试项目".into(),
+            project_dir: PathBuf::from("E:\\gis"),
+            map_output_dir: PathBuf::from("E:\\gis\\out"),
+            created_at: now,
+            archived: false,
+        };
+        db.upsert_project(&project).unwrap();
+        let conversation = Conversation {
+            id: Uuid::new_v4(),
+            project_id: project.id,
+            title: "测试会话".into(),
+            created_at: now,
+            updated_at: now,
+            archived: false,
+        };
+        db.upsert_conversation(&conversation).unwrap();
+        db.append_message(&Message {
+            id: Uuid::new_v4(),
+            conversation_id: conversation.id,
+            role: "user".into(),
+            content: "hello".into(),
+            created_at: now,
+        })
+        .unwrap();
+
+        assert!(db.set_conversation_archived(conversation.id, true).unwrap());
+        assert!(db.list_conversations(project.id).unwrap()[0].archived);
+        assert!(
+            db.set_conversation_archived(conversation.id, false)
+                .unwrap()
+        );
+        assert!(!db.list_conversations(project.id).unwrap()[0].archived);
+
+        assert!(db.set_project_archived(project.id, true).unwrap());
+        assert!(db.list_projects().unwrap()[0].archived);
+
+        assert!(db.delete_conversation(conversation.id).unwrap());
+        assert!(db.list_conversations(project.id).unwrap().is_empty());
+        assert!(db.list_messages(conversation.id).unwrap().is_empty());
+
+        assert!(db.delete_project(project.id).unwrap());
+        assert!(db.list_projects().unwrap().is_empty());
     }
 
     #[test]
@@ -871,5 +1073,56 @@ mod tests {
         Database::open(&healthy).unwrap();
         quarantine_corrupt_database(&healthy).unwrap();
         assert!(healthy.is_file());
+    }
+
+    #[test]
+    fn legacy_import_never_overwrites_existing_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("settings.json"),
+            r#"{"ai_api_key":"stale-old-key","ai_model":"old-model"}"#,
+        )
+        .unwrap();
+        let creds = MemoryCredentials::default();
+        creds.set(LLM_KEY_ACCOUNT, "fresh-current-key").unwrap();
+        let mut db = Database::open_memory().unwrap();
+        db.import_legacy(dir.path(), &creds).unwrap();
+        assert_eq!(
+            creds.get(LLM_KEY_ACCOUNT).unwrap().as_deref(),
+            Some("fresh-current-key"),
+            "旧版 settings.json 不得覆盖已有的系统凭据"
+        );
+    }
+
+    #[test]
+    fn list_conversation_tasks_returns_newest_first() {
+        let db = Database::open_memory().unwrap();
+        let project = Project {
+            id: Uuid::new_v4(),
+            name: "测试".into(),
+            project_dir: PathBuf::new(),
+            map_output_dir: PathBuf::new(),
+            created_at: Utc::now(),
+            archived: false,
+        };
+        db.upsert_project(&project).unwrap();
+        let conv = Conversation {
+            id: Uuid::new_v4(),
+            project_id: project.id,
+            title: "会话".into(),
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+            archived: false,
+        };
+        db.upsert_conversation(&conv).unwrap();
+        let mut first = TaskRecord::new(Some(conv.id), "任务1");
+        first.updated_at = Utc::now() - chrono::Duration::seconds(10);
+        let second = TaskRecord::new(Some(conv.id), "任务2");
+        db.save_task(&first).unwrap();
+        db.save_task(&second).unwrap();
+        let items = db.list_conversation_tasks(conv.id, 5).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].goal, "任务2");
+        assert_eq!(items[1].goal, "任务1");
     }
 }

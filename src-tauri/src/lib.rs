@@ -48,20 +48,25 @@ pub fn run() {
             let backend = Backend::new(database, workers.clone(), registry, app_root);
             app.manage(backend.clone());
             bridge::forward_backend_events(app.handle().clone(), backend.clone());
+            let warm_workers = workers.clone();
+            let init_backend = backend.clone();
             tauri::async_runtime::spawn(async move {
-                backend.start();
-                tokio::time::sleep(Duration::from_millis(200)).await;
-                workers.prewarm().await;
-                let settings = match backend.database.lock().await.load_settings() {
+                init_backend.start();
+                let settings = match init_backend.database.lock().await.load_settings() {
                     Ok(value) => value,
                     Err(error) => {
                         tracing::error!(%error);
                         return;
                     }
                 };
-                if let Err(error) = Backend::rebuild_orchestrator(&backend, &settings).await {
+                // 先初始化编排器（毫秒级），绝不让 15-45s 的 ArcPy 预热阻塞规划器就绪。
+                if let Err(error) = Backend::rebuild_orchestrator(&init_backend, &settings).await {
                     tracing::warn!(%error, "LLM orchestrator unavailable");
                 }
+                tokio::spawn(async move {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    warm_workers.prewarm().await;
+                });
             });
             Ok(())
         })
@@ -72,9 +77,13 @@ pub fn run() {
             commands::list_projects,
             commands::create_project,
             commands::update_project,
+            commands::archive_project,
+            commands::delete_project,
             commands::list_conversations,
             commands::create_conversation,
             commands::rename_conversation,
+            commands::archive_conversation,
+            commands::delete_conversation,
             commands::list_messages,
             commands::start_task,
             commands::approve_plan,
@@ -85,6 +94,7 @@ pub fn run() {
             commands::discover_runtimes,
             commands::probe_runtime,
             commands::set_execution_engine,
+            commands::test_llm_connection,
         ])
         .run(tauri::generate_context!())
         .expect("GISdo failed to start");

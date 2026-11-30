@@ -122,6 +122,49 @@ async fn dispatch_roundtrips_projects_conversations_and_tasks() {
         .await
         .unwrap_err();
     assert!(unknown.contains("未知命令"), "实际错误：{unknown}");
+
+    // 归档、恢复与删除会话/项目。
+    let archived_conv = Backend::dispatch(
+        &backend,
+        "archive_conversation",
+        json!({"projectId": project_id, "conversationId": conversation_id, "archived": true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(archived_conv["archived"], json!(true));
+
+    let archived_proj = Backend::dispatch(
+        &backend,
+        "archive_project",
+        json!({"projectId": project_id, "archived": true}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(archived_proj["archived"], json!(true));
+
+    Backend::dispatch(
+        &backend,
+        "delete_conversation",
+        json!({"conversationId": conversation_id}),
+    )
+    .await
+    .unwrap();
+    let convs_after = Backend::dispatch(
+        &backend,
+        "list_conversations",
+        json!({"projectId": project_id}),
+    )
+    .await
+    .unwrap();
+    assert!(convs_after.as_array().unwrap().is_empty());
+
+    Backend::dispatch(&backend, "delete_project", json!({"projectId": project_id}))
+        .await
+        .unwrap();
+    let projs_after = Backend::dispatch(&backend, "list_projects", json!({}))
+        .await
+        .unwrap();
+    assert!(projs_after.as_array().unwrap().is_empty());
 }
 
 #[tokio::test]

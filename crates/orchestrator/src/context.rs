@@ -198,6 +198,24 @@ pub fn discovery_roots(context: &Value) -> Vec<PathBuf> {
                 .filter(|path| path.exists()),
         );
     }
+    // Pro 插件同步的现场图层若携带真实磁盘路径且未附带空间参考元数据，
+    // 纳入勘察根以便自动读取字段/坐标系；已带完整元数据的不重复扫整个 .gdb。
+    if let Some(layers) = context
+        .pointer("/pro_inventory/layers")
+        .and_then(Value::as_array)
+    {
+        for layer in layers {
+            if layer.get("spatial_reference").is_some_and(|v| !v.is_null()) {
+                continue;
+            }
+            if let Some(source) = layer.get("data_source").and_then(Value::as_str) {
+                let path = PathBuf::from(source);
+                if path.exists() {
+                    candidates.push(path);
+                }
+            }
+        }
+    }
     let mut seen = BTreeSet::new();
     candidates
         .into_iter()

@@ -100,15 +100,31 @@ export function Hint({ label, children, side = "right" }: { label: string; child
   );
 }
 
+const WORKER_STATUS_LABEL: Record<WorkerState, string> = {
+  ready: "就绪",
+  busy: "运行中",
+  starting: "启动中",
+  recycling: "回收中",
+  failed: "异常",
+  stopped: "未启动",
+};
+
 export function WorkerChip({ label, status }: { label: string; status: WorkerState }) {
   const ready = status === "ready";
   const busy = status === "busy" || status === "starting" || status === "recycling";
-  const dot = ready ? "bg-success" : busy ? "animate-pulse bg-warning" : "bg-fg-3";
+  const failed = status === "failed";
+  const dot = ready
+    ? "bg-success"
+    : busy
+      ? "animate-pulse bg-warning"
+      : failed
+        ? "bg-danger"
+        : "bg-fg-3";
   return (
     <div className="flex items-center gap-2 rounded-full border border-line bg-surface px-3 py-1.5 text-xs">
       <span className={cn("h-1.5 w-1.5 rounded-full", dot)} />
       <span className="font-medium text-fg">{label}</span>
-      <span className="text-fg-3">{status}</span>
+      <span className="text-fg-3">{WORKER_STATUS_LABEL[status] ?? status}</span>
     </div>
   );
 }
@@ -119,12 +135,32 @@ export function StatusIcon({ status }: { status: TaskStatus }) {
   return <LoaderCircle className="h-4 w-4 animate-spin text-accent" />;
 }
 
+const MARKDOWN_COMPONENTS = {
+  table: ({ children, ...props }: HTMLAttributes<HTMLTableElement>) => (
+    <div className="my-4 w-full overflow-x-auto rounded-xl">
+      <table {...props}>{children}</table>
+    </div>
+  ),
+};
+
 /** memo:流式期间每 token 触发的是目标消息的重建,历史消息不重跑 Markdown 解析。 */
 export const MarkdownMessage = memo(function MarkdownMessage({ message }: { message: UiMessage }) {
-  if (message.role === "user") return <div className="ml-auto max-w-[78%] animate-fade-up whitespace-pre-wrap rounded-2xl rounded-br-md border border-line/70 bg-surface-3 px-4 py-3 text-[15px] leading-7 text-fg">{message.content}</div>;
-  return <div className="markdown-body max-w-[880px] animate-fade-up text-[15px] leading-7">
-    {/* The content has exactly one presentation path: rendered Markdown. */}
-    <ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content}</ReactMarkdown>
-    {message.streaming && <span aria-label="streaming" className="ml-1 inline-block h-4 w-1 animate-pulseSoft rounded bg-accent align-middle" />}
-  </div>;
+  if (message.role === "user") {
+    return (
+      <div className="ml-auto max-w-[78%] animate-fade-up whitespace-pre-wrap break-words rounded-2xl rounded-br-md border border-line/70 bg-surface-3 px-4 py-3 text-[15px] leading-7 text-fg">
+        {message.content}
+      </div>
+    );
+  }
+  return (
+    <div className="markdown-body min-w-0 max-w-[880px] animate-fade-up break-words text-[15px] leading-7">
+      {/* The content has exactly one presentation path: rendered Markdown. */}
+      <ReactMarkdown remarkPlugins={[remarkGfm]} components={MARKDOWN_COMPONENTS}>
+        {message.content}
+      </ReactMarkdown>
+      {message.streaming && (
+        <span aria-label="streaming" className="ml-1 inline-block h-4 w-1 animate-pulseSoft rounded bg-accent align-middle" />
+      )}
+    </div>
+  );
 });

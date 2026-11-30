@@ -52,6 +52,27 @@ pub enum DocumentError {
 }
 
 pub fn is_supported_document(path: &Path) -> bool {
+    // 跳过 ArcGIS/GDAL 生成的图层/栅格附属元数据 XML（如 *.shp.xml、*.tif.aux.xml），
+    // 避免污染文档语料或挤占文档上限。
+    if let Some(name) = path.file_name().and_then(|value| value.to_str()) {
+        let lower = name.to_lowercase();
+        if [
+            ".shp.xml",
+            ".dbf.xml",
+            ".tif.xml",
+            ".tiff.xml",
+            ".tif.aux.xml",
+            ".tiff.aux.xml",
+            ".img.aux.xml",
+            ".lyr.xml",
+            ".lyrx.xml",
+        ]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+        {
+            return false;
+        }
+    }
     path.extension()
         .and_then(|value| value.to_str())
         .map(str::to_lowercase)
@@ -110,10 +131,12 @@ fn discover_from(
                 .file_name()
                 .and_then(|value| value.to_str())
                 .is_some_and(|name| {
+                    let lower = name.to_lowercase();
                     matches!(
-                        name.to_lowercase().as_str(),
+                        lower.as_str(),
                         ".git" | "target" | "node_modules" | ".venv" | "__pycache__"
-                    )
+                    ) || lower.ends_with(".gdb")
+                        || lower.ends_with(".mdb")
                 })
         {
             continue;
@@ -631,5 +654,23 @@ mod tests {
         let text = read_entry_text_capped(&mut entry, &path, &mut warnings, 64).unwrap();
         assert_eq!(text.len(), 64);
         assert!(warnings.is_empty());
+    }
+
+    #[test]
+    fn skips_gis_sidecar_xml_and_gdb_directories() {
+        let temp = tempdir().unwrap();
+        fs::write(temp.path().join("brief.md"), "# 工作方案").unwrap();
+        fs::write(temp.path().join("parcels.shp.xml"), "<metadata/>").unwrap();
+        fs::write(temp.path().join("dem.tif.aux.xml"), "<PAMDataset/>").unwrap();
+        let gdb = temp.path().join("base.gdb");
+        fs::create_dir_all(&gdb).unwrap();
+        fs::write(gdb.join("internal.xml"), "<gdb/>").unwrap();
+
+        let discovered = discover_documents(&[temp.path().to_owned()], 16);
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(
+            discovered[0].file_name().and_then(|v| v.to_str()),
+            Some("brief.md")
+        );
     }
 }

@@ -57,6 +57,23 @@ pub async fn update_project(
 }
 
 #[tauri::command]
+pub async fn archive_project(
+    state: State<'_, Arc<Backend>>,
+    project_id: Uuid,
+    archived: bool,
+) -> Result<Project, String> {
+    state.archive_project(project_id, archived).await
+}
+
+#[tauri::command]
+pub async fn delete_project(
+    state: State<'_, Arc<Backend>>,
+    project_id: Uuid,
+) -> Result<(), String> {
+    state.delete_project(project_id).await
+}
+
+#[tauri::command]
 pub async fn list_conversations(
     state: State<'_, Arc<Backend>>,
     project_id: Uuid,
@@ -91,6 +108,26 @@ pub async fn rename_conversation(
     state
         .rename_conversation(project_id, conversation_id, title)
         .await
+}
+
+#[tauri::command]
+pub async fn archive_conversation(
+    state: State<'_, Arc<Backend>>,
+    project_id: Uuid,
+    conversation_id: Uuid,
+    archived: bool,
+) -> Result<Conversation, String> {
+    state
+        .archive_conversation(project_id, conversation_id, archived)
+        .await
+}
+
+#[tauri::command]
+pub async fn delete_conversation(
+    state: State<'_, Arc<Backend>>,
+    conversation_id: Uuid,
+) -> Result<(), String> {
+    state.delete_conversation(conversation_id).await
 }
 
 #[tauri::command]
@@ -161,4 +198,13 @@ pub async fn set_execution_engine(
     engine: ExecutionEngine,
 ) -> Result<Settings, String> {
     state.set_execution_engine(engine).await
+}
+
+#[tauri::command]
+pub async fn test_llm_connection(
+    state: State<'_, Arc<Backend>>,
+    settings: Option<Settings>,
+    api_key: Option<String>,
+) -> Result<Value, String> {
+    state.test_llm_connection(settings, api_key).await
 }

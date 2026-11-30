@@ -24,9 +24,9 @@ pub(crate) fn bridge_orchestrator_events(
     let mut events = orchestrator.subscribe();
     // 任务行落库去抖：同一任务同一状态（+计划哈希）只写一次，
     // 事件风暴下不再每事件整行重写 plan_json。
-    let saved_markers: Arc<
-        tokio::sync::Mutex<std::collections::HashMap<uuid::Uuid, (String, Option<String>)>>,
-    > = Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new()));
+    type SavedMarkerMap = std::collections::HashMap<uuid::Uuid, (String, Option<String>)>;
+    let saved_markers: Arc<tokio::sync::Mutex<SavedMarkerMap>> =
+        Arc::new(tokio::sync::Mutex::new(SavedMarkerMap::new()));
     tokio::spawn(async move {
         loop {
             let event = match events.recv().await {
@@ -75,8 +75,7 @@ pub(crate) fn bridge_orchestrator_events(
                     }
                 }
                 OrchestratorEvent::TaskStatus { task_id, .. }
-                | OrchestratorEvent::PlanReady { task_id, .. }
-                | OrchestratorEvent::TaskFailed { task_id, .. } => {
+                | OrchestratorEvent::PlanReady { task_id, .. } => {
                     if let Some(task) = orchestrator.get_task(*task_id).await {
                         let marker = (format!("{:?}", task.status), task.plan_hash.clone());
                         let skip = {
@@ -91,6 +90,40 @@ pub(crate) fn bridge_orchestrator_events(
                             }
                             backend.prune_retired().await;
                         }
+                    }
+                }
+                OrchestratorEvent::TaskFailed {
+                    task_id,
+                    message,
+                    uncertain_outputs,
+                } => {
+                    if let Some(task) = orchestrator.get_task(*task_id).await {
+                        let database = backend.database.lock().await;
+                        if let Err(error) = database.save_task(&task) {
+                            tracing::warn!(%error, "task persistence failed");
+                        }
+                        // 失败与 Uncertain 摘要落库，避免刷新或切会话后错误记录消失。
+                        if let Some(conversation_id) = task.conversation_id {
+                            let mut content = format!("> 任务失败：{message}");
+                            if !uncertain_outputs.is_empty() {
+                                content.push_str("\n\n**状态不确定的输出路径（请人工检查）：**\n");
+                                for output in uncertain_outputs {
+                                    content.push_str(&format!("- `{output}`\n"));
+                                }
+                            }
+                            let record = Message {
+                                id: Uuid::new_v4(),
+                                conversation_id,
+                                role: "assistant".into(),
+                                content,
+                                created_at: chrono::Utc::now(),
+                            };
+                            if let Err(error) = database.append_message(&record) {
+                                tracing::warn!(%error, "failure message persistence failed");
+                            }
+                        }
+                        drop(database);
+                        backend.prune_retired().await;
                     }
                 }
                 OrchestratorEvent::LlmMetric {
@@ -132,7 +165,7 @@ fn event_name(event: &OrchestratorEvent) -> &'static str {
         OrchestratorEvent::LogLine { .. } => "log_line",
         OrchestratorEvent::TaskCompleted { .. } => "task_completed",
         OrchestratorEvent::TaskFailed { .. } => "task_failed",
-        OrchestratorEvent::LlmMetric { .. } => "log_line",
+        OrchestratorEvent::LlmMetric { .. } => "llm_metric",
     }
 }
 

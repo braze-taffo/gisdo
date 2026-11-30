@@ -90,8 +90,11 @@ async fn main() -> anyhow::Result<()> {
             Database::open_default()?
         }
     };
-    // 与桌面壳相同的旧版迁移入口：检测到 ~/.gisdo 时导入一次。
-    if let Some(user_dirs) = UserDirs::new() {
+    // 仅在使用默认数据库时执行旧版 ~/.gisdo 迁移；显式指定 --db 的测试/独立实例
+    // 不应导入旧版配置或触碰全局系统凭据。
+    if options.db.is_none()
+        && let Some(user_dirs) = UserDirs::new()
+    {
         let legacy_root = user_dirs.home_dir().join(".gisdo");
         if legacy_root.is_dir()
             && let Err(error) = database.import_legacy(&legacy_root, &WindowsCredentialStore)
@@ -114,8 +117,8 @@ async fn main() -> anyhow::Result<()> {
     );
     backend.start();
     let warm = backend.clone();
+    let warm_workers = workers.clone();
     tokio::spawn(async move {
-        workers.prewarm().await;
         let settings = match warm.database.lock().await.load_settings() {
             Ok(value) => value,
             Err(error) => {
@@ -123,9 +126,13 @@ async fn main() -> anyhow::Result<()> {
                 return;
             }
         };
+        // 先初始化编排器，避免 Worker 预热期间调用 start_task 误报 "LLM 尚未配置"。
         if let Err(error) = Backend::rebuild_orchestrator(&warm, &settings).await {
             tracing::warn!(%error, "LLM orchestrator unavailable");
         }
+        tokio::spawn(async move {
+            warm_workers.prewarm().await;
+        });
     });
     let static_dir = options
         .static_dir

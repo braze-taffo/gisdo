@@ -34,16 +34,21 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
 
 async function demoCall(command: string, args?: Record<string, unknown>): Promise<unknown> {
   switch (command) {
-    case "bootstrap": return { settings: demoSettings, projects: demoProjects, tool_count: 518, stable_prefix_hash: "4ff80a9a-demo-stable-prefix", data_model: "sqlite_independent_from_legacy_json" } satisfies BootstrapPayload;
+    case "bootstrap": return { settings: demoSettings, projects: demoProjects, tool_count: 567, stable_prefix_hash: "4ff80a9a-demo-stable-prefix", data_model: "sqlite_independent_from_legacy_json", worker_statuses: { pro: "ready", arcmap: "ready" } } satisfies BootstrapPayload;
     case "get_settings": return demoSettings;
     case "save_settings": return (args?.input as { settings: Settings }).settings;
+    case "test_llm_connection": return { ok: true, elapsed_ms: 42, model: demoSettings.ai_model };
     case "list_projects": return demoProjects;
-    case "create_project": return { id: crypto.randomUUID(), name: args?.name, project_dir: args?.projectDir, map_output_dir: args?.mapOutputDir, created_at: new Date().toISOString() };
+    case "create_project": return { id: crypto.randomUUID(), name: args?.name, project_dir: args?.projectDir, map_output_dir: args?.mapOutputDir, created_at: new Date().toISOString(), archived: false };
     case "update_project": return args?.project;
+    case "archive_project": return { ...(demoProjects.find((p) => p.id === args?.projectId) ?? demoProjects[0]), archived: Boolean(args?.archived) };
+    case "delete_project": return null;
     case "list_conversations": return demoConversations.filter((item) => item.project_id === args?.projectId);
     case "list_messages": return [];
-    case "create_conversation": return { id: crypto.randomUUID(), project_id: args?.projectId, title: args?.title ?? "新对话", created_at: new Date().toISOString(), updated_at: new Date().toISOString() };
+    case "create_conversation": return { id: crypto.randomUUID(), project_id: args?.projectId, title: args?.title ?? "新对话", created_at: new Date().toISOString(), updated_at: new Date().toISOString(), archived: false };
     case "rename_conversation": return { ...demoConversations[0], title: args?.title };
+    case "archive_conversation": return { ...(demoConversations.find((c) => c.id === args?.conversationId) ?? demoConversations[0]), archived: Boolean(args?.archived) };
+    case "delete_conversation": return null;
     case "discover_runtimes": return [
       { kind: "pro", python_path: demoSettings.modern_python, version: "Python 3.11.11 · ArcPy ready", healthy: true },
       { kind: "arcmap", python_path: demoSettings.arcmap_python, version: "Python 2.7.10 · ArcPy ready", healthy: true },
@@ -63,10 +68,14 @@ export const api = {
   listProjects: () => call<Project[]>("list_projects"),
   createProject: (name: string, projectDir: string, mapOutputDir: string) => call<Project>("create_project", { name, projectDir, mapOutputDir }),
   updateProject: (project: Project) => call<Project>("update_project", { project }),
+  archiveProject: (projectId: string, archived: boolean) => call<Project>("archive_project", { projectId, archived }),
+  deleteProject: (projectId: string) => call<void>("delete_project", { projectId }),
   listConversations: (projectId: string) => call<Conversation[]>("list_conversations", { projectId }),
   listMessages: (conversationId: string) => call<Array<UiMessage & { created_at: string }>>("list_messages", { conversationId }),
   createConversation: (projectId: string, title?: string) => call<Conversation>("create_conversation", { projectId, title }),
   renameConversation: (projectId: string, conversationId: string, title: string) => call<Conversation>("rename_conversation", { projectId, conversationId, title }),
+  archiveConversation: (projectId: string, conversationId: string, archived: boolean) => call<Conversation>("archive_conversation", { projectId, conversationId, archived }),
+  deleteConversation: (conversationId: string) => call<void>("delete_conversation", { conversationId }),
   startTask: (conversationId: string | undefined, goal: string, context?: unknown) => call<string>("start_task", { conversationId, goal, context }),
   approvePlan: (taskId: string, planHash: string) => call<void>("approve_plan", { taskId, planHash }),
   answerTaskQuestion: (taskId: string, answer: string) => call<void>("answer_task_question", { taskId, answer }),
@@ -76,4 +85,9 @@ export const api = {
   discoverRuntimes: () => call<RuntimeConfig[]>("discover_runtimes"),
   probeRuntime: (kind: RuntimeKind, pythonPath: string) => call<RuntimeConfig>("probe_runtime", { kind, pythonPath }),
   setExecutionEngine: (engine: "worker" | "legacy") => call<Settings>("set_execution_engine", { engine }),
+  testLlmConnection: (settings?: Settings, apiKey?: string) =>
+    call<{ ok: boolean; elapsed_ms: number; model: string }>("test_llm_connection", {
+      settings: settings ?? null,
+      apiKey: apiKey || null,
+    }),
 };
