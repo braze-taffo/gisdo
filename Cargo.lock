@@ -1389,7 +1389,7 @@ dependencies = [
 
 [[package]]
 name = "gisdo-desktop"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "directories",
@@ -1408,7 +1408,7 @@ dependencies = [
 
 [[package]]
 name = "gisdo-document-intake"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "calamine",
  "encoding_rs",
@@ -1422,7 +1422,7 @@ dependencies = [
 
 [[package]]
 name = "gisdo-domain"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "serde",
@@ -1432,7 +1432,7 @@ dependencies = [
 
 [[package]]
 name = "gisdo-llm"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "bytes",
  "futures-util",
@@ -1448,7 +1448,7 @@ dependencies = [
 
 [[package]]
 name = "gisdo-orchestrator"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "async-trait",
  "chrono",
@@ -1470,7 +1470,7 @@ dependencies = [
 
 [[package]]
 name = "gisdo-safety"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "chrono",
  "gisdo-domain",
@@ -1485,7 +1485,7 @@ dependencies = [
 
 [[package]]
 name = "gisdo-service"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -1514,7 +1514,7 @@ dependencies = [
 
 [[package]]
 name = "gisdo-storage"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "anyhow",
  "chrono",
@@ -1532,7 +1532,7 @@ dependencies = [
 
 [[package]]
 name = "gisdo-worker-client"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "gisdo-domain",
  "parking_lot",
